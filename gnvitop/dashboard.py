@@ -748,6 +748,41 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
   #ui-tooltip.visible { opacity: 1; }
 
+  /* In-page custom modal for prompt/confirm inside embedded WebViews */
+  .ui-dialog-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.65);
+    backdrop-filter: blur(4px);
+    z-index: 9200;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .ui-dialog-overlay.open { display: flex; }
+  .ui-dialog-box {
+    width: min(420px, 94vw);
+    background: var(--surface);
+    border: 1px solid var(--border-hover);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow-popover);
+  }
+  .ui-dialog-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text-strong);
+    margin-bottom: 10px;
+    line-height: 1.45;
+  }
+  .ui-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 16px;
+  }
+
   /* Toast banner */
   #ui-toast {
     position: fixed;
@@ -1180,6 +1215,37 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
   .gpu-pill-sub { font-size: 10.5px; opacity: 0.85; font-weight: 400; }
 
+  .var-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 4px;
+  }
+  .var-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--local-text);
+    cursor: pointer;
+    transition: all 0.14s;
+  }
+  .var-chip:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .quick-toggles-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    margin-top: 8px;
+  }
+  .quick-toggles-grid .toggle-switch {
+    font-size: 12px;
+  }
+
   /* ── Tab 3 & 4: Scrollable Settings Pages ── */
   .single-scroll-pane {
     flex: 1;
@@ -1469,6 +1535,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="ui-dialog-overlay" id="ui-dialog-overlay">
+  <div class="ui-dialog-box" onclick="event.stopPropagation()">
+    <div class="ui-dialog-title" id="ui-dialog-message"></div>
+    <input class="f-input" id="ui-dialog-input" style="display:none;margin-top:4px" autocomplete="off">
+    <div class="ui-dialog-actions">
+      <button type="button" class="btn-secondary" id="ui-dialog-cancel">取消</button>
+      <button type="button" class="btn-primary" id="ui-dialog-ok">确定</button>
+    </div>
+  </div>
+</div>
+
 <div id="ui-toast"></div>
 
 <script>
@@ -1509,6 +1586,78 @@ function showToast(msg) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
 }
 
+// Universal clipboard helper (works in embedded WebViews and non-HTTPS LAN IPs under --host 0.0.0.0)
+async function copyTextSafe(text) {
+  const str = String(text ?? '');
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(str);
+      return true;
+    } catch (e) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, str.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return !!ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Embedded-WebView-safe async confirm & prompt dialogs (replaces native window.prompt/confirm)
+let _activeDialogResolve = null;
+function _openUiDialog({message, isPrompt = false, defaultValue = ''}) {
+  return new Promise(resolve => {
+    const overlay = document.getElementById('ui-dialog-overlay');
+    const msgEl = document.getElementById('ui-dialog-message');
+    const inputEl = document.getElementById('ui-dialog-input');
+    const okBtn = document.getElementById('ui-dialog-ok');
+    const cancelBtn = document.getElementById('ui-dialog-cancel');
+    if (!overlay) {
+      resolve(isPrompt ? window.prompt(message, defaultValue) : window.confirm(message));
+      return;
+    }
+    _activeDialogResolve = val => {
+      _activeDialogResolve = null;
+      overlay.classList.remove('open');
+      resolve(val);
+    };
+    msgEl.textContent = message;
+    if (isPrompt) {
+      inputEl.style.display = 'block';
+      inputEl.value = defaultValue || '';
+      setTimeout(() => { inputEl.focus(); inputEl.select(); }, 20);
+    } else {
+      inputEl.style.display = 'none';
+    }
+    okBtn.onclick = () => _activeDialogResolve && _activeDialogResolve(isPrompt ? inputEl.value : true);
+    cancelBtn.onclick = () => _activeDialogResolve && _activeDialogResolve(isPrompt ? null : false);
+    inputEl.onkeydown = e => {
+      if (e.key === 'Enter') { e.preventDefault(); okBtn.click(); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancelBtn.click(); }
+    };
+    overlay.classList.add('open');
+    if (!isPrompt) setTimeout(() => okBtn.focus(), 20);
+  });
+}
+
+function uiConfirm(message) {
+  return _openUiDialog({message, isPrompt: false});
+}
+
+function uiPrompt(message, defaultValue = '') {
+  return _openUiDialog({message, isPrompt: true, defaultValue});
+}
+
 // ── State ──
 let autoRefreshTimer = null;
 let autoRefreshEnabled = localStorage.getItem('gnvitop-auto-refresh') !== 'false';
@@ -1527,9 +1676,11 @@ let serverConfigs = [];
 let savedConfigSnapshot = null;
 let selectedServerIndex = 0;
 let monitorLocal = true;
+let openBrowserOnStart = true;
 let metricSettings = {gpu: true, cpu: true, memory: true, disk: true};
 let localDiskPath = '~';
 let zonesConfig = [];
+let promptStylePresets = {};
 let agentConfig = {
   master_host: 'localhost',
   master_zone: '',
@@ -1544,6 +1695,25 @@ let agentConfig = {
   local_agent: {
     zone: '', lan_ip: '', egress_mode: 'direct', egress_peer: '', egress_port: 7890,
     egress_proxy_url: '', python_env: '', workdir: '', agent_enabled: false, allowed_gpus: null, agent_note: ''
+  },
+  prompt_options: {
+    style: 'standard',
+    show_rules: true,
+    show_topology: true,
+    show_ssh: true,
+    show_ephemeral: true,
+    show_gpus: true,
+    show_forbidden_gpus: true,
+    show_env: true,
+    show_disk: true,
+    show_proxy: true,
+    proxy_only_when_needed: false,
+    show_note: true,
+    show_cmd_template: false,
+    doc_template: '',
+    rules_text: '',
+    host_template: '',
+    cmd_template: ''
   }
 };
 let webhookConfig = {
@@ -1579,6 +1749,8 @@ let tunnelStatusTimer = null;
 let promptPreviewTimer = null;
 let lastRenderedPrompt = '';
 let agentGlobalExpanded = false;
+let agentTemplateExpanded = false;
+let lastFocusedTemplateId = null;
 
 let historyHost = null;
 let historyRange = '1h';
@@ -1665,8 +1837,8 @@ function openServerEditor(alias) {
   openManager('servers', alias);
 }
 
-function closeManager() {
-  if (hasUnsavedChanges && !confirm('有尚未保存的配置更改，确定直接关闭吗？')) return;
+async function closeManager() {
+  if (hasUnsavedChanges && !(await uiConfirm('有尚未保存的配置更改，确定直接关闭吗？'))) return;
   if (hasUnsavedChanges && savedConfigSnapshot) applyLoadedConfig(savedConfigSnapshot);
   const overlay = document.getElementById('manager-overlay');
   if (overlay) overlay.classList.remove('open');
@@ -1686,6 +1858,11 @@ function closeManagerOnBackdrop(event) {
 }
 
 document.addEventListener('keydown', event => {
+  if (_activeDialogResolve && event.key === 'Escape') {
+    event.preventDefault();
+    document.getElementById('ui-dialog-cancel')?.click();
+    return;
+  }
   const overlay = document.getElementById('manager-overlay');
   const isManagerOpen = overlay && overlay.classList.contains('open');
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && isManagerOpen) {
@@ -1732,12 +1909,17 @@ function applyLoadedConfig(data) {
     agent_enabled: true, allowed_gpus: null, agent_note: '', password: ''
   }, h));
   monitorLocal = data.monitor_local !== false;
+  openBrowserOnStart = data.open_browser !== false;
   metricSettings = normalizeMetricConfig(data.metrics);
   localDiskPath = data.local_disk_path || data.disk_path || '~';
   zonesConfig = data.zones || [];
+  if (data.prompt_style_presets) {
+    promptStylePresets = data.prompt_style_presets;
+  }
   if (data.agent_config) {
     agentConfig = Object.assign({}, agentConfig, data.agent_config, {
-      local_agent: Object.assign({}, agentConfig.local_agent, (data.agent_config || {}).local_agent || {})
+      local_agent: Object.assign({}, agentConfig.local_agent, (data.agent_config || {}).local_agent || {}),
+      prompt_options: Object.assign({}, agentConfig.prompt_options, (data.agent_config || {}).prompt_options || {})
     });
   }
   if (data.webhook_config) {
@@ -1751,8 +1933,8 @@ function applyLoadedConfig(data) {
     selectedServerIndex = Math.max(0, serverConfigs.length - 1);
   }
   savedConfigSnapshot = deepClone({
-    hosts: serverConfigs, monitor_local: monitorLocal, metrics: metricSettings,
-    local_disk_path: localDiskPath, zones: zonesConfig,
+    hosts: serverConfigs, monitor_local: monitorLocal, open_browser: openBrowserOnStart,
+    metrics: metricSettings, local_disk_path: localDiskPath, zones: zonesConfig,
     agent_config: agentConfig, webhook_config: webhookConfig
   });
   markDirty(false);
@@ -1825,6 +2007,7 @@ async function saveAllConfigs(silentToast = false) {
     const body = {
       hosts: serverConfigs.map(serializeHostForSave),
       monitor_local: monitorLocal,
+      open_browser: openBrowserOnStart,
       metrics: metricSettings,
       local_disk_path: localDiskPath,
       zones: zonesConfig,
@@ -2194,10 +2377,10 @@ function cloneServerConfig(index) {
   showToast('已克隆机器配置，请修改连接地址后点击右上角保存');
 }
 
-function removeServerConfig(index) {
+async function removeServerConfig(index) {
   const host = serverConfigs[index];
   if (!host) return;
-  if (!confirm(`确定要移除服务器 "${host.alias}" 吗？（需点击右上角「保存全部设置」正式生效）`)) return;
+  if (!(await uiConfirm(`确定要移除服务器 "${host.alias}" 吗？（需点击右上角「保存全部设置」正式生效）`))) return;
   serverConfigs.splice(index, 1);
   if (selectedServerIndex >= serverConfigs.length) {
     selectedServerIndex = Math.max(0, serverConfigs.length - 1);
@@ -2435,8 +2618,8 @@ function selectAgentPreset(id) {
   schedulePromptPreview(50);
 }
 
-function createAgentPreset() {
-  const name = prompt('请输入新任务预设名称（例如：大模型微调 / 超参搜索）：');
+async function createAgentPreset() {
+  const name = await uiPrompt('请输入新任务预设名称（例如：大模型微调 / 超参搜索）：');
   if (!name || !name.trim()) return;
   const cleanName = name.trim();
   const id = 'preset_' + Date.now();
@@ -2466,10 +2649,10 @@ function createAgentPreset() {
   schedulePromptPreview(50);
 }
 
-function renameAgentPreset() {
+async function renameAgentPreset() {
   const preset = getActivePresetObj();
   if (!preset) return;
-  const name = prompt('修改任务预设名称：', preset.name);
+  const name = await uiPrompt('修改任务预设名称：', preset.name);
   if (!name || !name.trim()) return;
   preset.name = name.trim();
   markDirty(true);
@@ -2477,10 +2660,10 @@ function renameAgentPreset() {
   schedulePromptPreview(80);
 }
 
-function deleteAgentPreset() {
+async function deleteAgentPreset() {
   const preset = getActivePresetObj();
   if (!preset) return;
-  if (!confirm(`确定删除任务预设 "${preset.name}" 吗？`)) return;
+  if (!(await uiConfirm(`确定删除任务预设 "${preset.name}" 吗？`))) return;
   agentConfig.presets = (agentConfig.presets || []).filter(p => p.id !== preset.id);
   agentConfig.active_preset = 'default';
   markDirty(true);
@@ -2508,6 +2691,77 @@ function removeZoneConfig(zIdx) {
   markDirty(true);
   renderAgentStudio();
   schedulePromptPreview(120);
+}
+
+function getEffectivePromptOptions() {
+  const preset = getActivePresetObj();
+  if (preset && preset.prompt_options && preset.prompt_options.override_global) {
+    return preset.prompt_options;
+  }
+  agentConfig.prompt_options = agentConfig.prompt_options || {};
+  return agentConfig.prompt_options;
+}
+
+function togglePresetPromptOverride(checked) {
+  const preset = getActivePresetObj();
+  if (!preset) return;
+  if (checked) {
+    preset.prompt_options = Object.assign(deepClone(agentConfig.prompt_options || {}), preset.prompt_options || {}, {override_global: true});
+  } else if (preset.prompt_options) {
+    preset.prompt_options.override_global = false;
+  }
+  markDirty(true);
+  renderAgentStudio();
+  schedulePromptPreview(80);
+}
+
+function applyPromptStylePreset(styleKey) {
+  const tpl = (promptStylePresets || {})[styleKey];
+  const target = getEffectivePromptOptions();
+  target.style = styleKey;
+  if (tpl) {
+    Object.keys(tpl).forEach(k => {
+      if (k !== 'label') target[k] = tpl[k];
+    });
+  }
+  markDirty(true);
+  renderAgentStudio();
+  schedulePromptPreview(60);
+  showToast('已套用提示词风格：' + (tpl ? tpl.label : styleKey));
+}
+
+function updatePromptOpt(field, value, reRender = false) {
+  const target = getEffectivePromptOptions();
+  target[field] = value;
+  if (['doc_template', 'rules_text', 'host_template', 'cmd_template'].includes(field)) {
+    target.style = 'custom';
+  }
+  markDirty(true);
+  if (reRender) renderAgentStudio();
+  schedulePromptPreview(150);
+}
+
+function insertTemplateVar(token) {
+  const el = lastFocusedTemplateId ? document.getElementById(lastFocusedTemplateId) : null;
+  if (el && el.tagName === 'TEXTAREA') {
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    el.value = el.value.slice(0, start) + token + el.value.slice(end);
+    el.focus();
+    const pos = start + token.length;
+    el.setSelectionRange(pos, pos);
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    return;
+  }
+  copyTextSafe(token).then(ok => {
+    if (ok) showToast('已复制变量 ' + token + '，可粘贴到下方模板框');
+  });
+}
+
+function renderVarChips(vars) {
+  return `<div class="var-chips">${vars.map(([tok, tip]) =>
+    `<button type="button" class="var-chip" data-tip="${escapeHtml(tip)}" onclick="insertTemplateVar('${tok}')">${escapeHtml(tok)}</button>`
+  ).join('')}</div>`;
 }
 
 function renderAgentStudio() {
@@ -2611,6 +2865,39 @@ function renderAgentStudio() {
     `;
   }).join('');
 
+  const pOpts = getEffectivePromptOptions();
+  const presetOverriding = !!(activePreset && activePreset.prompt_options && activePreset.prompt_options.override_global);
+  const hostVarsList = [
+    ['{{alias}}', '服务器别名'],
+    ['{{zone_and_type}}', '所属网段与临时机标记'],
+    ['{{gpu_spec}}', 'GPU 型号与数量规格'],
+    ['{{allowed_gpus}}', '允许使用的卡号列表'],
+    ['{{forbidden_gpus}}', '禁止使用的卡号列表'],
+    ['{{ssh_line}}', '整行：SSH 连接与内网 IP（受开关控制）'],
+    ['{{gpus_line}}', '整行：可用显卡说明（受开关控制）'],
+    ['{{env_line}}', '整行：Python 与工作目录（未填或关闭时自动隐藏）'],
+    ['{{disk_line}}', '整行：磁盘剩余空间（受开关控制）'],
+    ['{{proxy_line}}', '整行：外网与代理借道说明（受开关控制）'],
+    ['{{ephemeral_line}}', '整行：临时机到期提醒'],
+    ['{{note_line}}', '整行：单机备注'],
+    ['{{cmd_block}}', '整块：启动参考命令（开启启动命令时生效）'],
+    ['{{hostname}}', '连接地址 HostName'],
+    ['{{lan_ip}}', '同网段内网 IP'],
+    ['{{proxy_url}}', '解析后的 HTTP 代理 URL'],
+    ['{{python_env}}', 'Python 环境路径'],
+    ['{{workdir}}', '工作目录'],
+  ];
+  const docVarsList = [
+    ['{{preset_name}}', '当前方案名称'],
+    ['{{export_time}}', '导出时间'],
+    ['{{master_info}}', '主控节点与所属网段'],
+    ['{{task_note_section}}', '预设专项要求段落'],
+    ['{{rules_section}}', '使用说明/规则段落'],
+    ['{{topology_section}}', '网络拓扑与传输规则段落'],
+    ['{{host_count}}', '可用机器台数'],
+    ['{{hosts_section}}', '所有可用机器渲染汇总结果'],
+  ];
+
   col.innerHTML = `
     ${activePreset ? `
       <div class="form-section" style="padding:12px 14px">
@@ -2620,6 +2907,111 @@ function renderAgentStudio() {
         </div>
       </div>
     ` : ''}
+
+    <div class="form-section" style="padding:12px 14px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <span style="font-size:12px;font-weight:700;color:var(--text-strong)">&#9998; 提示词内容裁剪与自定义模板</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <button type="button" class="btn-tiny" style="${pOpts.style==='minimal'?'border-color:var(--accent);color:var(--local-text);font-weight:600':''}" onclick="applyPromptStylePreset('minimal')">极简清单</button>
+          <button type="button" class="btn-tiny" style="${pOpts.style==='standard'?'border-color:var(--accent);color:var(--local-text);font-weight:600':''}" onclick="applyPromptStylePreset('standard')">标准清爽</button>
+          <button type="button" class="btn-tiny" style="${pOpts.style==='strict'?'border-color:var(--accent);color:var(--local-text);font-weight:600':''}" onclick="applyPromptStylePreset('strict')">严格指令</button>
+          <button type="button" class="btn-tiny" style="color:var(--local-text)" onclick="agentTemplateExpanded=!agentTemplateExpanded; renderAgentStudio();">
+            ${agentTemplateExpanded ? '收起模板编辑 ▲' : '编辑文字模板 ▼'}
+          </button>
+        </div>
+      </div>
+
+      <div class="quick-toggles-grid">
+        <label class="toggle-switch">
+          <input type="checkbox" ${pOpts.show_rules !== false ? 'checked' : ''} onchange="updatePromptOpt('show_rules', this.checked, agentTemplateExpanded)">
+          <span class="toggle-knob"></span>
+          <span class="toggle-label">使用说明/规则</span>
+        </label>
+        <label class="toggle-switch">
+          <input type="checkbox" ${pOpts.show_topology !== false ? 'checked' : ''} onchange="updatePromptOpt('show_topology', this.checked)">
+          <span class="toggle-knob"></span>
+          <span class="toggle-label">网络拓扑与传输</span>
+        </label>
+        <label class="toggle-switch" data-tip="开启时，仅当某台机器填写了 Python 路径或工作目录才会输出；关闭则一律不写环境与目录">
+          <input type="checkbox" ${pOpts.show_env !== false ? 'checked' : ''} onchange="updatePromptOpt('show_env', this.checked)">
+          <span class="toggle-knob"></span>
+          <span class="toggle-label">环境与工作目录</span>
+        </label>
+        <label class="toggle-switch">
+          <input type="checkbox" ${pOpts.show_disk !== false ? 'checked' : ''} onchange="updatePromptOpt('show_disk', this.checked)">
+          <span class="toggle-knob"></span>
+          <span class="toggle-label">磁盘剩余空间</span>
+        </label>
+        <label class="toggle-switch">
+          <input type="checkbox" ${pOpts.show_proxy !== false ? 'checked' : ''} onchange="updatePromptOpt('show_proxy', this.checked, true)">
+          <span class="toggle-knob"></span>
+          <span class="toggle-label">外网与代理说明</span>
+        </label>
+        ${pOpts.show_proxy !== false ? `
+          <label class="toggle-switch" data-tip="勾选后，直连不限速的机器不显示外网说明，只对需要借道挂代理的机器输出提醒">
+            <input type="checkbox" ${pOpts.proxy_only_when_needed ? 'checked' : ''} onchange="updatePromptOpt('proxy_only_when_needed', this.checked)">
+            <span class="toggle-knob"></span>
+            <span class="toggle-label">仅需挂代理时显示</span>
+          </label>
+        ` : ''}
+        <label class="toggle-switch">
+          <input type="checkbox" ${pOpts.show_forbidden_gpus !== false ? 'checked' : ''} onchange="updatePromptOpt('show_forbidden_gpus', this.checked)">
+          <span class="toggle-knob"></span>
+          <span class="toggle-label">标注禁用卡号</span>
+        </label>
+        <label class="toggle-switch" data-tip="是否在每台机器下附带含 CUDA_VISIBLE_DEVICES / nohup 的 bash 启动参考代码块">
+          <input type="checkbox" ${pOpts.show_cmd_template ? 'checked' : ''} onchange="updatePromptOpt('show_cmd_template', this.checked, agentTemplateExpanded)">
+          <span class="toggle-knob"></span>
+          <span class="toggle-label">附带启动命令块 (CUDA_VISIBLE_DEVICES 等)</span>
+        </label>
+      </div>
+
+      ${agentTemplateExpanded ? `
+        <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:12px;display:grid;gap:12px">
+          ${activePreset ? `
+            <label class="toggle-switch">
+              <input type="checkbox" ${presetOverriding ? 'checked' : ''} onchange="togglePresetPromptOverride(this.checked)">
+              <span class="toggle-knob"></span>
+              <span class="toggle-label">为当前任务预设「${escapeHtml(activePreset.name)}」独立保存一套显示项与文字模板（不勾选则所有预设共用全局模板）</span>
+            </label>
+          ` : ''}
+
+          ${pOpts.show_rules !== false ? `
+            <div class="field">
+              <label>使用说明 / 全局规则正文（可自由删改措辞；<code>{{notify_line}}</code> 会在启用通知联动时自动替换为通知说明）</label>
+              <textarea class="f-textarea" id="tpl-rules" style="min-height:84px;font-family:ui-monospace,monospace;font-size:12px" onfocus="lastFocusedTemplateId='tpl-rules'" oninput="updatePromptOpt('rules_text', this.value)">${escapeHtml(pOpts.rules_text ?? '')}</textarea>
+            </div>
+          ` : ''}
+
+          <div class="field">
+            <label>单台服务器条目模板（未启用或留空的 <code>{{..._line}}</code> 占位行会自动移除，不留空行；点击下方蓝色标签可插入光标处）</label>
+            ${renderVarChips(hostVarsList)}
+            <textarea class="f-textarea" id="tpl-host" style="min-height:125px;font-family:ui-monospace,monospace;font-size:12px" onfocus="lastFocusedTemplateId='tpl-host'" oninput="updatePromptOpt('host_template', this.value)">${escapeHtml(pOpts.host_template ?? '')}</textarea>
+          </div>
+
+          ${pOpts.show_cmd_template ? `
+            <div class="field">
+              <label>启动命令代码块模板（仅开启「附带启动命令块」时渲染）</label>
+              ${renderVarChips([
+                ['{{proxy_export_line}}', '需要代理时自动生成 export HTTP_PROXY=...'],
+                ['{{workdir_cd_line}}', '填了工作目录时生成 mkdir && cd'],
+                ['{{device_env_prefix}}', 'CUDA_VISIBLE_DEVICES=... 前缀'],
+                ['{{device_var}}', 'CUDA_VISIBLE_DEVICES 或 MACA_VISIBLE_DEVICES'],
+                ['{{allowed_gpus}}', '允许卡号列表'],
+                ['{{python_or_default}}', '填写的 Python 路径（未填为 python3）'],
+              ])}
+              <textarea class="f-textarea" id="tpl-cmd" style="min-height:76px;font-family:ui-monospace,monospace;font-size:12px" onfocus="lastFocusedTemplateId='tpl-cmd'" oninput="updatePromptOpt('cmd_template', this.value)">${escapeHtml(pOpts.cmd_template ?? '')}</textarea>
+            </div>
+          ` : ''}
+
+          <div class="field">
+            <label>全局文档总骨架模板</label>
+            ${renderVarChips(docVarsList)}
+            <textarea class="f-textarea" id="tpl-doc" style="min-height:110px;font-family:ui-monospace,monospace;font-size:12px" onfocus="lastFocusedTemplateId='tpl-doc'" oninput="updatePromptOpt('doc_template', this.value)">${escapeHtml(pOpts.doc_template ?? '')}</textarea>
+          </div>
+        </div>
+      ` : ''}
+    </div>
 
     <div class="form-section" style="padding:12px 14px">
       <div class="form-section-title" style="margin-bottom:${agentGlobalExpanded ? '12px' : '0'};cursor:pointer" onclick="agentGlobalExpanded=!agentGlobalExpanded; renderAgentStudio();">
@@ -2747,10 +3139,10 @@ async function fetchPromptPreview() {
 
 async function copyAgentPrompt() {
   if (!lastRenderedPrompt) await fetchPromptPreview();
-  try {
-    await navigator.clipboard.writeText(lastRenderedPrompt);
+  const ok = await copyTextSafe(lastRenderedPrompt);
+  if (ok) {
     showToast('提示词已复制到剪贴板！可直接粘贴给 Agent');
-  } catch (e) {
+  } else {
     showToast('复制失败，请手动在右侧预览框全选复制');
   }
 }
@@ -3029,6 +3421,16 @@ function renderGeneralPane() {
             `).join('')}
           </select>
         </div>
+        <div class="field full">
+          <label>服务启动行为（适用于托盘外壳托管 / 常驻后台）</label>
+          <div style="padding-top:4px">
+            <label class="toggle-switch">
+              <input type="checkbox" ${openBrowserOnStart ? 'checked' : ''} onchange="openBrowserOnStart=this.checked; markDirty(true);">
+              <span class="toggle-knob"></span>
+              <span class="toggle-label">启动 gnvitop 时自动弹出系统浏览器（通过托盘后台无终端启动时已默认自动静默，也可在此彻底关闭）</span>
+            </label>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -3110,7 +3512,7 @@ async function exportServerConfig() {
 
 async function importConfigFile(file) {
   if (!file) return;
-  if (!confirm('导入此配置文件将覆盖当前全部服务器与工作台配置，确定继续？')) return;
+  if (!(await uiConfirm('导入此配置文件将覆盖当前全部服务器与工作台配置，确定继续？'))) return;
   try {
     const payload = JSON.parse(await file.text());
     const resp = await fetch('/api/config/import', {
@@ -3139,7 +3541,7 @@ async function importSshConfig(replace) {
   const msg = replace
     ? '用 ~/.ssh/config 替换当前全部服务器列表？'
     : '从 ~/.ssh/config 增量导入新主机？（不会覆盖已有同地址主机）';
-  if (!confirm(msg)) return;
+  if (!(await uiConfirm(msg))) return;
   try {
     const resp = await fetch('/api/config/import-ssh', {
       method: 'POST',
@@ -3355,9 +3757,9 @@ function toggleCollapse(alias) {
 }
 
 function copySshCmd(alias) {
-  navigator.clipboard.writeText('ssh ' + alias).then(() => {
-    showToast(`已复制命令：ssh ${alias}`);
-  }).catch(() => {});
+  copyTextSafe('ssh ' + alias).then(ok => {
+    if (ok) showToast(`已复制命令：ssh ${alias}`);
+  });
 }
 
 function setInterval_(secs) {
@@ -4170,21 +4572,35 @@ function updateTime(ts) {
   document.getElementById('update-time').textContent = '更新于 ' + d.toLocaleTimeString();
 }
 
+function _pullCachedAndRender() {
+  fetchData(false).then(data => {
+    lastData = data;
+    renderSummary(data.hosts);
+    renderZoneFilterBar(data.hosts);
+    renderHosts(data.hosts);
+    updateTime(data.updated_at);
+    checkWatchedNotifications(data.hosts);
+    scheduleConnectingHostsPoll();
+  }).catch(() => {});
+}
+
 function setupAutoRefresh() {
   clearInterval(autoRefreshTimer);
   if (!autoRefreshEnabled) return;
   autoRefreshTimer = setInterval(() => {
+    // Save WebView CPU/GPU when tray window is minimized/hidden (backend warmer & ntfy still run 24/7!)
+    if (document.hidden && !notifyEnabled) return;
     flashRefreshBtn();
-    fetchData(false).then(data => {
-      lastData = data;
-      renderSummary(data.hosts);
-      renderZoneFilterBar(data.hosts);
-      renderHosts(data.hosts);
-      updateTime(data.updated_at);
-      checkWatchedNotifications(data.hosts);
-    }).catch(() => {});
+    _pullCachedAndRender();
   }, refreshIntervalSecs * 1000);
 }
+
+// Instant refresh from warm backend cache the moment tray window is shown again
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && autoRefreshEnabled) {
+    _pullCachedAndRender();
+  }
+});
 
 async function init() {
   setTheme(currentTheme);

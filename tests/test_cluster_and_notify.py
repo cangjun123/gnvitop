@@ -240,22 +240,54 @@ class PromptBuilderTests(unittest.TestCase):
             },
         ]
 
-    def test_default_prompt_includes_topology_proxy_whitelist_and_ephemeral(self):
+    def test_default_prompt_is_clean_without_forced_cmd_or_fake_workdir(self):
         md = prompt_builder.build_agent_prompt(self.config, live_hosts=self.live_hosts, now_ts=self.now)
         self.assertIn("my-org/ckpt-hub", md)
         self.assertIn("gnvitop --notify", md)
-        # srv-a1 allows [2, 3] and explicitly forbids [0, 1]
-        self.assertIn("仅限 `GPU 2, 3`", md)
-        self.assertIn("严禁使用 `GPU 0, 1`", md)
+        # srv-a1 allows [2, 3] and notes unavailable [0, 1]
+        self.assertIn("`GPU 2, 3`", md)
+        self.assertIn("不可用卡：`GPU 0, 1`", md)
         # gw-b1 has agent_enabled=False so must not appear as an allocatable host card,
         # while srv-b2 borrows gw-b1's LAN IP 192.168.2.10:7890!
         self.assertNotIn("### [gw-b1]", md)
         self.assertIn("http://192.168.2.10:7890", md)
-        self.assertIn("100.64.0.0/10", md)
-        # MetaX vendor uses MACA_VISIBLE_DEVICES
-        self.assertIn("MACA_VISIBLE_DEVICES=", md)
+        # By default ("standard" style), no bash CUDA_VISIBLE_DEVICES block and no fake ~/agent_runs on rent-h800!
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", md)
+        self.assertNotIn("MACA_VISIBLE_DEVICES", md)
+        self.assertNotIn("~/agent_runs", md)
+        # Filled workdir on srv-a1 IS shown when show_env=True
+        self.assertIn("/data/runs", md)
         # Ephemeral countdown
         self.assertIn("剩余约 5.0 小时", md)
+
+    def test_strict_style_and_custom_user_templates_and_field_toggles(self):
+        # 1. Strict style turns on command blocks & device env vars
+        strict_cfg = json.loads(json.dumps(self.config))
+        strict_cfg["agent_config"]["prompt_options"] = {"style": "strict"}
+        strict_md = prompt_builder.build_agent_prompt(strict_cfg, live_hosts=self.live_hosts, now_ts=self.now)
+        self.assertIn("CUDA_VISIBLE_DEVICES=", strict_md)
+        self.assertIn("MACA_VISIBLE_DEVICES=", strict_md)
+        self.assertIn("100.64.0.0/10", strict_md)
+
+        # 2. Turning show_env=False hides filled workdir & python_env completely
+        no_env_cfg = json.loads(json.dumps(self.config))
+        no_env_cfg["agent_config"]["prompt_options"] = {"style": "standard", "show_env": False, "show_rules": False}
+        no_env_md = prompt_builder.build_agent_prompt(no_env_cfg, live_hosts=self.live_hosts, now_ts=self.now)
+        self.assertNotIn("/data/runs", no_env_md)
+        self.assertNotIn("/opt/conda/envs", no_env_md)
+        self.assertNotIn("使用说明", no_env_md)
+
+        # 3. Fully custom user doc_template & host_template
+        custom_cfg = json.loads(json.dumps(self.config))
+        custom_cfg["agent_config"]["prompt_options"] = {
+            "style": "custom",
+            "doc_template": "# 自定义集群 ({{host_count}} 台)\n{{hosts_section}}",
+            "host_template": "* {{alias}} [{{zone}}] -> 卡: {{allowed_gpus}} {{proxy_url}}",
+        }
+        custom_md = prompt_builder.build_agent_prompt(custom_cfg, live_hosts=self.live_hosts, now_ts=self.now)
+        self.assertIn("# 自定义集群 (3 台)", custom_md)
+        self.assertIn("* srv-a1 [网段A] -> 卡: 2, 3", custom_md)
+        self.assertIn("* srv-b2 [网段B] -> 卡: 0, 1 http://192.168.2.10:7890", custom_md)
 
     def test_preset_override_and_file_export(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -268,8 +300,8 @@ class PromptBuilderTests(unittest.TestCase):
             self.assertIn("单卡跑满即可", text)
             self.assertNotIn("### [srv-a1]", text)
             self.assertIn("### [srv-b2]", text)
-            self.assertIn("仅限 `GPU 1`", text)
-            self.assertIn("严禁使用 `GPU 0, 2`", text)
+            self.assertIn("`GPU 1`", text)
+            self.assertIn("不可用卡：`GPU 0, 2`", text)
 
 
 class NotifierTests(unittest.TestCase):

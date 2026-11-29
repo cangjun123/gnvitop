@@ -13,21 +13,26 @@ import threading
 def _kill_stale_gnvitop_windows(port):
     """Windows: find and kill a previous gnvitop holding the port via netstat."""
     import subprocess
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         result = subprocess.run(
-            ["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True,
+            ["netstat", "-ano", "-p", "tcp"],
+            capture_output=True, text=True, creationflags=no_win,
         )
+        my_pid = os.getpid()
         for line in result.stdout.splitlines():
             parts = line.split()
             if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].endswith(f":{port}"):
                 pid = int(parts[4])
+                if pid == my_pid or pid <= 0:
+                    continue
                 task = subprocess.run(
                     ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, creationflags=no_win,
                 ).stdout.lower()
                 if "python" in task or "gnvitop" in task:
                     os.kill(pid, signal.SIGTERM)
-                    print(f"Killed previous gnvitop (PID {pid}) on port {port}")
+                    print(f"Killed previous gnvitop (PID {pid}) on port {port}", flush=True)
                     import time
                     time.sleep(0.5)
                 return
@@ -71,7 +76,28 @@ def _kill_stale_gnvitop(port):
         pass
 
 
+def _configure_stdio():
+    """Ensure UTF-8 & line-buffered stdio when spawned by Windows tray shells."""
+    import sys
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace", line_buffering=True)
+            except Exception:
+                pass
+
+
+def _is_interactive_tty():
+    import sys
+    try:
+        return bool(sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         prog="gnvitop",
         description="Global nvitop: web-based GPU monitoring dashboard for remote servers via SSH.",
@@ -91,6 +117,11 @@ def main():
         "--no-browser",
         action="store_true",
         help="Do not open browser automatically",
+    )
+    parser.add_argument(
+        "--open-browser",
+        action="store_true",
+        help="Force opening browser on start even in background/non-TTY mode",
     )
     parser.add_argument(
         "--ssh-config",
@@ -207,8 +238,18 @@ def main():
             # Fast-path: try reading warm cache from a locally running gnvitop web server
             try:
                 import json as _json
+                import sys as _sys
                 import urllib.request as _ureq
-                with _ureq.urlopen(f"http://127.0.0.1:{args.port}/api/gpus", timeout=0.8) as resp:
+                from .server import RUNTIME_STATE_PATH
+                probe_port = args.port
+                user_passed_port = any(a in ("-p", "--port") or a.startswith("--port=") for a in _sys.argv[1:])
+                if not user_passed_port and os.path.exists(RUNTIME_STATE_PATH):
+                    try:
+                        with open(RUNTIME_STATE_PATH, "r", encoding="utf-8") as rf:
+                            probe_port = int((_json.load(rf) or {}).get("port") or probe_port)
+                    except Exception:
+                        pass
+                with _ureq.urlopen(f"http://127.0.0.1:{probe_port}/api/gpus", timeout=0.8) as resp:
                     live_hosts = (_json.loads(resp.read().decode("utf-8")) or {}).get("hosts")
             except Exception:
                 live_hosts = None
@@ -285,9 +326,16 @@ def main():
     # Kill stale gnvitop process if it's holding the port
     _kill_stale_gnvitop(args.port)
 
-    from .server import app, _start_background_warmer, tunnel_manager, load_server_config
+    from .server import (
+        RUNTIME_STATE_PATH,
+        app,
+        _start_background_warmer,
+        load_config_payload,
+        tunnel_manager,
+    )
+    cfg_payload = load_config_payload()
     _start_background_warmer()
-    tunnel_manager.sync(load_server_config())
+    tunnel_manager.sync(cfg_payload["hosts"])
 
     # Detect if running inside an SSH session
     is_ssh = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
@@ -296,7 +344,7 @@ def main():
     # (unless user explicitly set --host)
     host = args.host
     user_set_host = any(
-        arg in ("--host",) for arg in os.sys.argv[1:]
+        arg in ("--host",) or arg.startswith("--host=") for arg in os.sys.argv[1:]
     )
     if is_ssh and not user_set_host:
         host = "0.0.0.0"
@@ -307,18 +355,39 @@ def main():
         parts = ssh_conn.split()
         server_ip = parts[2] if len(parts) >= 3 else "this_server_ip"
         display_url = f"http://{server_ip}:{args.port}"
+        browser_url = display_url
     else:
-        display_url = f"http://{host}:{args.port}"
+        browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        display_url = f"http://{browser_host}:{args.port}"
+        browser_url = display_url
 
-    # cmd.exe may not render ANSI colors — only colorize on POSIX terminals
-    if os.name == "nt":
-        print(f"gnvitop v{__version__} — {display_url}")
+    # Persist active server port so `gnvitop --prompt` auto-discovers non-default ports (e.g. 18099)
+    try:
+        import json as _json
+        os.makedirs(os.path.dirname(RUNTIME_STATE_PATH), exist_ok=True)
+        with open(RUNTIME_STATE_PATH, "w", encoding="utf-8") as rf:
+            _json.dump({"port": args.port, "host": host, "pid": os.getpid()}, rf)
+    except OSError:
+        pass
+
+    # cmd.exe / piped tray shells may not render ANSI colors — only colorize on POSIX TTYs
+    if os.name == "nt" or not _is_interactive_tty():
+        print(f"gnvitop v{__version__} — {display_url}", flush=True)
     else:
-        print(f"gnvitop v{__version__} — \033[1;36m{display_url}\033[0m")
-    print("Press Ctrl+C to stop.\n")
+        print(f"gnvitop v{__version__} — \033[1;36m{display_url}\033[0m", flush=True)
+    print("Press Ctrl+C to stop.\n", flush=True)
 
-    if not args.no_browser and not is_ssh:
-        threading.Timer(1.0, lambda: webbrowser.open(display_url)).start()
+    env_no_browser = str(os.environ.get("GNVITOP_NO_BROWSER") or "").strip().lower() in ("1", "true", "yes")
+    if args.no_browser or env_no_browser or is_ssh:
+        should_open_browser = False
+    elif args.open_browser:
+        should_open_browser = True
+    else:
+        # Suppress browser popups when disabled in UI config OR when spawned by a background tray shell (non-TTY)
+        should_open_browser = bool(cfg_payload.get("open_browser", True)) and _is_interactive_tty()
+
+    if should_open_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(browser_url)).start()
 
     # Start history sampler (opt-in via --history)
     if args.history:
@@ -336,7 +405,7 @@ def main():
     _original_echo = click.echo
     click.echo = lambda *a, **kw: None
     try:
-        app.run(host=host, port=args.port, debug=False)
+        app.run(host=host, port=args.port, debug=False, threaded=True)
     finally:
         click.echo = _original_echo
 

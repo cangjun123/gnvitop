@@ -24,6 +24,7 @@ test('wide management center replaces narrow 380px drawer and exposes all 4 work
   assert.match(source, /id="pane-agent"/);
   assert.match(source, /id="pane-notify"/);
   assert.match(source, /id="pane-general"/);
+  assert.match(source, /id="ui-dialog-overlay"/);
 });
 
 test('GPU preset selection and toggle logic handles null (all) and explicit index arrays cleanly', () => {

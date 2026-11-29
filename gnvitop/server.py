@@ -28,13 +28,16 @@ import paramiko
 from . import __version__
 from .dashboard import DASHBOARD_HTML
 from .history import HistoryStore
+from .prompt_builder import PROMPT_STYLE_PRESETS, normalize_prompt_options
 
 app = Flask(__name__)
 
 SSH_CONFIG_PATH = os.path.expanduser("~/.ssh/config")
 SERVER_CONFIG_PATH = os.path.expanduser("~/.gnvitop/servers.json")
 SECRET_KEY_PATH = os.path.expanduser("~/.gnvitop/.secret")
+RUNTIME_STATE_PATH = os.path.expanduser("~/.gnvitop/runtime.json")
 PASSWORD_ENC_PREFIX = "gnv1:"
+_WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 HISTORY_PATH = os.path.expanduser("~/.gnvitop/history.jsonl")
 DEFAULT_PROMPT_EXPORT_PATH = os.path.expanduser("~/.gnvitop/CLUSTER_PROMPT.md")
 SSH_TIMEOUT = 45
@@ -400,12 +403,17 @@ def _normalize_agent_config(cfg):
                 alias = str(k).strip()
                 if alias:
                     host_gpus[alias] = _normalize_allowed_gpus(v)
+        preset_prompt_opts = None
+        if isinstance(p.get("prompt_options"), dict):
+            preset_prompt_opts = normalize_prompt_options(p["prompt_options"])
+            preset_prompt_opts["override_global"] = bool(p["prompt_options"].get("override_global", False))
         presets.append({
             "id": pid,
             "name": name,
             "task_note": str(p.get("task_note") or "").strip(),
             "enabled_hosts": enabled_hosts,
             "host_gpus": host_gpus,
+            "prompt_options": preset_prompt_opts,
         })
     auto_path = str(src.get("auto_export_path") or "").strip()
     if auto_path:
@@ -429,6 +437,7 @@ def _normalize_agent_config(cfg):
         "active_preset": str(src.get("active_preset") or "default").strip(),
         "presets": presets,
         "local_agent": _normalize_local_agent(src.get("local_agent")),
+        "prompt_options": normalize_prompt_options(src.get("prompt_options")),
     }
 
 
@@ -590,6 +599,7 @@ def _config_payload(
     zones=None,
     agent_config=None,
     webhook_config=None,
+    open_browser=True,
 ):
     normalized_metrics = _normalize_metrics(metrics)
     return {
@@ -597,6 +607,7 @@ def _config_payload(
         "imported_from_ssh": True,
         "ssh_config_path": SSH_CONFIG_PATH,
         "monitor_local": bool(monitor_local),
+        "open_browser": bool(open_browser),
         "metrics": normalized_metrics,
         "local_disk_path": _normalize_disk_path(local_disk_path),
         "hosts": _dedupe_hosts(hosts, default_metrics=normalized_metrics),
@@ -625,14 +636,17 @@ def save_server_config(
     zones=None,
     agent_config=None,
     webhook_config=None,
+    open_browser=None,
 ):
     # Preserve extended sections if a caller uses the legacy 4-argument signature.
-    if zones is None or agent_config is None or webhook_config is None:
+    if zones is None or agent_config is None or webhook_config is None or open_browser is None:
         existing_raw = _read_raw_config_file()
         if zones is None:
             zones = existing_raw.get("zones", [])
         if agent_config is None:
             agent_config = existing_raw.get("agent_config")
+        if open_browser is None:
+            open_browser = existing_raw.get("open_browser", True)
         if webhook_config is None:
             raw_wh = existing_raw.get("webhook_config") or {}
             if isinstance(raw_wh, dict):
@@ -651,6 +665,7 @@ def save_server_config(
         zones=zones,
         agent_config=agent_config,
         webhook_config=webhook_config,
+        open_browser=open_browser,
     )
     disk_payload = json.loads(json.dumps(payload))
     for host in disk_payload["hosts"]:
@@ -698,6 +713,7 @@ def save_config_payload(payload):
         zones=payload.get("zones", []),
         agent_config=payload.get("agent_config"),
         webhook_config=wh,
+        open_browser=payload.get("open_browser", True),
     )
 
 
@@ -748,6 +764,7 @@ def load_config_payload():
         "imported_from_ssh": data.get("imported_from_ssh", True),
         "ssh_config_path": data.get("ssh_config_path", SSH_CONFIG_PATH),
         "monitor_local": bool(data.get("monitor_local", True)),
+        "open_browser": bool(data.get("open_browser", True)),
         "metrics": metrics,
         "local_disk_path": _normalize_disk_path(local_disk_path),
         "hosts": hosts,
@@ -1098,6 +1115,7 @@ if os.name == "nt":
             output = subprocess.run(
                 ["tasklist", "/V", "/FO", "CSV", "/NH"],
                 capture_output=True, text=True, timeout=60,
+                creationflags=_WIN_NO_WINDOW,
             ).stdout
             for line in output.splitlines():
                 cols = next(_csv.reader([line]), [])
@@ -1137,6 +1155,7 @@ if os.name == "nt":
                  "utilization.gpu,temperature.gpu",
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=30,
+                creationflags=_WIN_NO_WINDOW,
             ).stdout.strip()
         except FileNotFoundError:
             result["status"] = "no_gpu"
@@ -1155,6 +1174,7 @@ if os.name == "nt":
             pmon_out = subprocess.run(
                 ["nvidia-smi", "pmon", "-c", "1", "-s", "m"],
                 capture_output=True, text=True, timeout=30,
+                creationflags=_WIN_NO_WINDOW,
             ).stdout
             _attach_processes(gpus, _win_pmon_csv(pmon_out))
         except Exception:
@@ -1285,7 +1305,7 @@ class _NativeSshPipe:
         cmd += ["-W", f"{hostname}:{port}", hostname]
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, env=env)
+            stderr=subprocess.DEVNULL, env=env, creationflags=_WIN_NO_WINDOW)
 
     def send(self, data):
         self.proc.stdin.write(data)
@@ -2244,6 +2264,11 @@ def api_gpus():
     return jsonify({"hosts": data, "updated_at": last_update})
 
 
+@app.route("/healthz")
+def healthz():
+    return jsonify({"ok": True, "version": __version__})
+
+
 def _public_config_response(saved):
     with cache_lock:
         cached_hosts = list(cache["data"])
@@ -2251,10 +2276,12 @@ def _public_config_response(saved):
     return {
         "hosts": [public_host_config(h) for h in saved["hosts"]],
         "monitor_local": saved["monitor_local"],
+        "open_browser": bool(saved.get("open_browser", True)),
         "metrics": saved["metrics"],
         "local_disk_path": saved["local_disk_path"],
         "zones": saved.get("zones", []),
         "agent_config": saved.get("agent_config", _normalize_agent_config(None)),
+        "prompt_style_presets": PROMPT_STYLE_PRESETS,
         "webhook_config": public_webhook_config(saved.get("webhook_config")),
         "config_path": SERVER_CONFIG_PATH,
         "ssh_config_path": SSH_CONFIG_PATH,
@@ -2299,6 +2326,7 @@ def api_save_config_hosts():
         return jsonify({"error": "hosts must be a list"}), 400
 
     monitor_local = bool(payload.get("monitor_local", prev_payload["monitor_local"]))
+    open_browser = bool(payload.get("open_browser", prev_payload.get("open_browser", True)))
     metrics = _normalize_metrics(payload.get("metrics", prev_payload["metrics"]))
     local_disk_path = _normalize_disk_path(
         payload.get("local_disk_path", payload.get("disk_path", prev_payload["local_disk_path"]))
@@ -2339,6 +2367,7 @@ def api_save_config_hosts():
         zones=zones,
         agent_config=agent_config,
         webhook_config=webhook_config,
+        open_browser=open_browser,
     )
     _reconcile_cache_after_config_change(prev_payload, saved)
     tunnel_manager.sync(saved["hosts"])
