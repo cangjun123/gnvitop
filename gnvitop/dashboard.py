@@ -2135,8 +2135,11 @@ async function saveAllConfigs(silentToast = false) {
   const btn = document.getElementById('btn-save-all');
   const msgEl = document.getElementById('manager-status-msg');
   if (btn) { btn.disabled = true; btn.textContent = '正在保存…'; }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
     // Sync browser watchedHosts into webhookConfig if watched_only is enabled
+    if (!webhookConfig.events) webhookConfig.events = {};
     webhookConfig.events.watched_hosts = [...watchedHosts];
     const body = {
       hosts: serverConfigs.map(serializeHostForSave),
@@ -2152,6 +2155,7 @@ async function saveAllConfigs(silentToast = false) {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),
+      signal: ctrl.signal,
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || '保存失败');
@@ -2174,9 +2178,11 @@ async function saveAllConfigs(silentToast = false) {
     if (msgEl) msgEl.textContent = '上次保存于 ' + new Date().toLocaleTimeString();
     return true;
   } catch (e) {
-    showToast('保存失败：' + e.message);
+    const msg = e.name === 'AbortError' ? '保存请求超时，请检查后台进程状态' : e.message;
+    showToast('保存失败：' + msg);
     return false;
   } finally {
+    clearTimeout(timer);
     if (btn) { btn.disabled = false; btn.innerHTML = '&#128190; 保存全部设置'; }
   }
 }

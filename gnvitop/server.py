@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,9 @@ from flask import Flask, jsonify, request, Response
 warnings.filterwarnings("ignore", message=r".*has been moved to cryptography\.hazmat\.decrepit")
 import paramiko
 
+# Silence Paramiko's background Transport thread tracebacks on banner resets / offline hosts
+logging.getLogger("paramiko").setLevel(logging.CRITICAL + 1)
+
 from . import __version__
 from .dashboard import DASHBOARD_HTML
 from .history import HistoryStore
@@ -40,6 +44,7 @@ PASSWORD_ENC_PREFIX = "gnv1:"
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 HISTORY_PATH = os.path.expanduser("~/.gnvitop/history.jsonl")
 DEFAULT_PROMPT_EXPORT_PATH = os.path.expanduser("~/.gnvitop/CLUSTER_PROMPT.md")
+SSH_CONNECT_TIMEOUT = 12
 SSH_TIMEOUT = 45
 DEFAULT_DISK_PATH = "~"
 DEFAULT_TUNNEL_PORT = 7890
@@ -1326,7 +1331,7 @@ class _NativeSshPipe:
             env["SSH_ASKPASS_REQUIRE"] = "force"
             env["DISPLAY"] = "gnvitop"
         cmd = [ssh_exe, "-o", "StrictHostKeyChecking=no",
-               "-o", "ConnectTimeout=20"]
+               "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}"]
         if password:
             # BatchMode would disable password auth entirely.
             cmd += ["-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password,keyboard-interactive"]
@@ -1386,9 +1391,9 @@ def _make_ssh_client(hostname, port, user, identity_file, password=None, sock=No
             "hostname": hostname,
             "port": port,
             "username": user,
-            "timeout": SSH_TIMEOUT,
-            "banner_timeout": SSH_TIMEOUT,
-            "auth_timeout": SSH_TIMEOUT,
+            "timeout": SSH_CONNECT_TIMEOUT,
+            "banner_timeout": 20,
+            "auth_timeout": 20,
             "allow_agent": True,
             "look_for_keys": True,
         }
@@ -1414,8 +1419,12 @@ def _make_ssh_client(hostname, port, user, identity_file, password=None, sock=No
         raise
     except (paramiko.SSHException, EOFError, OSError) as original_error:
         # Windows corporate-VPN quirk: raw sockets get cut during the banner
-        # exchange while native ssh.exe passes. Retry through it.
-        if os.name == "nt":
+        # exchange while native ssh.exe passes. Skip fallback when TCP itself
+        # timed out, refused connection, or failed DNS resolution.
+        unrecoverable_tcp = isinstance(
+            original_error, (TimeoutError, socket.timeout, ConnectionRefusedError, socket.gaierror)
+        )
+        if os.name == "nt" and not unrecoverable_tcp:
             ssh_exe = _win_ssh_exe()
             if ssh_exe:
                 pipe = None
@@ -1541,22 +1550,23 @@ def _is_ssh_pair_alive(client, jump_client):
 
 
 class SshConnectionPool:
-    """Thread-safe persistent SSH connection pool with transparent auto-reconnect."""
+    """Thread-safe persistent SSH connection pool with non-blocking prune & auto-reconnect."""
 
     def __init__(self):
         self._map_lock = threading.Lock()
-        self._entries = {}  # alias -> dict(lock, key, client, jump_client, last_used)
+        self._entries = {}  # alias -> dict(lock, key, client, jump_client, last_used, disposed)
 
     def _get_entry(self, alias):
         with self._map_lock:
             entry = self._entries.get(alias)
-            if entry is None:
+            if entry is None or entry.get("disposed"):
                 entry = {
                     "lock": threading.Lock(),
                     "key": None,
                     "client": None,
                     "jump_client": None,
                     "last_used": 0.0,
+                    "disposed": False,
                 }
                 self._entries[alias] = entry
             return entry
@@ -1583,63 +1593,87 @@ class SshConnectionPool:
         entry = self._get_entry(alias)
 
         with entry["lock"]:
-            reused = False
-            if entry["key"] == wanted_key and _is_ssh_pair_alive(entry["client"], entry["jump_client"]):
-                reused = True
-            else:
-                _close_ssh_pair(entry["client"], entry["jump_client"])
-                entry["client"], entry["jump_client"] = None, None
-                entry["client"], entry["jump_client"] = _open_host_ssh_session(host_info, hosts_by_alias)
-                entry["key"] = wanted_key
-
+            if entry["disposed"]:
+                return self.exec_command(
+                    host_info, command, hosts_by_alias=hosts_by_alias,
+                    timeout=timeout, stdin_data=stdin_data, use_pool=use_pool,
+                )
             try:
-                stdin, stdout, stderr = entry["client"].exec_command(command, timeout=timeout)
-                if stdin_data is not None:
-                    stdin.write(stdin_data)
-                    stdin.flush()
-                    stdin.channel.shutdown_write()
-                out = stdout.read().decode("utf-8", errors="replace")
-                err = stderr.read().decode("utf-8", errors="replace")
-                rc = stdout.channel.recv_exit_status()
-                entry["last_used"] = time.time()
-                return rc, out, err
-            except (paramiko.SSHException, EOFError, OSError):
-                _close_ssh_pair(entry["client"], entry["jump_client"])
-                entry["client"], entry["jump_client"] = None, None
-                if not reused:
-                    raise
-                # Cached connection dropped mid-flight: transparently reconnect once
-                entry["client"], entry["jump_client"] = _open_host_ssh_session(host_info, hosts_by_alias)
-                entry["key"] = wanted_key
-                stdin, stdout, stderr = entry["client"].exec_command(command, timeout=timeout)
-                if stdin_data is not None:
-                    stdin.write(stdin_data)
-                    stdin.flush()
-                    stdin.channel.shutdown_write()
-                out = stdout.read().decode("utf-8", errors="replace")
-                err = stderr.read().decode("utf-8", errors="replace")
-                rc = stdout.channel.recv_exit_status()
-                entry["last_used"] = time.time()
-                return rc, out, err
+                reused = False
+                if entry["key"] == wanted_key and _is_ssh_pair_alive(entry["client"], entry["jump_client"]):
+                    reused = True
+                else:
+                    _close_ssh_pair(entry["client"], entry["jump_client"])
+                    entry["client"], entry["jump_client"] = None, None
+                    entry["key"] = wanted_key
+                    entry["client"], entry["jump_client"] = _open_host_ssh_session(host_info, hosts_by_alias)
 
-    def prune(self, active_hosts):
-        """Close pooled sessions for removed, disabled, or reconfigured hosts."""
+                try:
+                    stdin, stdout, stderr = entry["client"].exec_command(command, timeout=timeout)
+                    if stdin_data is not None:
+                        stdin.write(stdin_data)
+                        stdin.flush()
+                        stdin.channel.shutdown_write()
+                    out = stdout.read().decode("utf-8", errors="replace")
+                    err = stderr.read().decode("utf-8", errors="replace")
+                    rc = stdout.channel.recv_exit_status()
+                    entry["last_used"] = time.time()
+                    return rc, out, err
+                except (paramiko.SSHException, EOFError, OSError):
+                    _close_ssh_pair(entry["client"], entry["jump_client"])
+                    entry["client"], entry["jump_client"] = None, None
+                    if not reused or entry["disposed"]:
+                        raise
+                    # Cached connection dropped mid-flight: transparently reconnect once
+                    entry["key"] = wanted_key
+                    entry["client"], entry["jump_client"] = _open_host_ssh_session(host_info, hosts_by_alias)
+                    stdin, stdout, stderr = entry["client"].exec_command(command, timeout=timeout)
+                    if stdin_data is not None:
+                        stdin.write(stdin_data)
+                        stdin.flush()
+                        stdin.channel.shutdown_write()
+                    out = stdout.read().decode("utf-8", errors="replace")
+                    err = stderr.read().decode("utf-8", errors="replace")
+                    rc = stdout.channel.recv_exit_status()
+                    entry["last_used"] = time.time()
+                    return rc, out, err
+            finally:
+                if entry["disposed"]:
+                    c, jc = entry["client"], entry["jump_client"]
+                    entry["client"], entry["jump_client"] = None, None
+                    _close_ssh_pair(c, jc)
+
+    def prune(self, active_hosts, wait_close=False):
+        """Detach and close pooled sessions for removed/changed hosts without blocking HTTP callers."""
         hosts_by_alias = {h["alias"]: h for h in active_hosts if h.get("alias")}
         valid_keys = {
             h["alias"]: _pool_conn_key(h, hosts_by_alias)
             for h in active_hosts
             if h.get("alias") and h.get("enabled", True)
         }
-        to_close = []
+        to_close_pairs = []
         with self._map_lock:
             for alias, entry in list(self._entries.items()):
                 if alias not in valid_keys or (entry["key"] is not None and entry["key"] != valid_keys[alias]):
                     self._entries.pop(alias, None)
-                    to_close.append(entry)
-        for entry in to_close:
-            with entry["lock"]:
-                _close_ssh_pair(entry["client"], entry["jump_client"])
-                entry["client"], entry["jump_client"] = None, None
+                    entry["disposed"] = True
+                    if entry["lock"].acquire(blocking=False):
+                        try:
+                            c, jc = entry["client"], entry["jump_client"]
+                            entry["client"], entry["jump_client"] = None, None
+                            if c is not None or jc is not None:
+                                to_close_pairs.append((c, jc))
+                        finally:
+                            entry["lock"].release()
+
+        if to_close_pairs:
+            def _close_all():
+                for c, jc in to_close_pairs:
+                    _close_ssh_pair(c, jc)
+            if wait_close:
+                _close_all()
+            else:
+                threading.Thread(target=_close_all, daemon=True).start()
 
 
 ssh_pool = SshConnectionPool()
@@ -2181,10 +2215,7 @@ class TunnelManager:
         state["stop"].set()
         client = state.get("client")
         if client is not None:
-            try:
-                client.close()
-            except Exception:
-                pass
+            threading.Thread(target=_close_ssh_pair, args=(client, None), daemon=True).start()
 
     def _run(self, state):
         backoff = 5

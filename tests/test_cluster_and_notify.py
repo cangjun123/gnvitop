@@ -665,8 +665,40 @@ class Phase2PoolHangAndSshMeshTests(unittest.TestCase):
             self.assertTrue(created[0].closed)
 
             # Changing port or removing host prunes and closes pooled session
-            pool.prune([{"alias": "srv-1", "hostname": "10.0.0.11", "port": 2222, "user": "root", "enabled": True}])
+            pool.prune(
+                [{"alias": "srv-1", "hostname": "10.0.0.11", "port": 2222, "user": "root", "enabled": True}],
+                wait_close=True,
+            )
             self.assertTrue(created[1].closed)
+
+            # Non-blocking prune test: if a background probe is stuck dialing a dead host,
+            # saving/pruning must return immediately (< 100ms) instead of hanging on entry["lock"]!
+            import threading as _th
+            dial_entered = _th.Event()
+            release_dial = _th.Event()
+
+            def slow_open(host_info, hosts_by_alias=None):
+                dial_entered.set()
+                release_dial.wait(timeout=5.0)
+                c = _FakeClient()
+                created.append(c)
+                return c, None
+
+            dead_host = {"alias": "dead-srv", "hostname": "10.99.99.99", "port": 22, "user": "root", "enabled": True}
+            with patch.object(server, "_open_host_ssh_session", side_effect=slow_open):
+                bg = _th.Thread(target=lambda: pool.exec_command(dead_host, "cmd"), daemon=True)
+                bg.start()
+                self.assertTrue(dial_entered.wait(timeout=2.0))
+
+                t_start = time.monotonic()
+                pool.prune([])  # User disables/deletes dead-srv and clicks Save
+                elapsed_ms = (time.monotonic() - t_start) * 1000.0
+                self.assertLess(elapsed_ms, 100.0)
+
+                release_dial.set()
+                bg.join(timeout=2.0)
+                # Once the slow dial finally finishes, the disposed entry auto-closes its session
+                self.assertTrue(created[-1].closed)
 
     def test_unified_probe_and_6col_process_parser_with_commas(self):
         sys_json = json.dumps({
