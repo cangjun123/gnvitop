@@ -71,20 +71,23 @@ _GPU_QUERY = (
 )
 _PROC_QUERY = (
     r"nvidia-smi pmon -c 1 -s m 2>/dev/null | tail -n +3"
-    r" | while read gpu pid type mem cmd; do"
-    r' if [ "$pid" != "-" ]; then'
-    r" user=$(ps -o user= -p $pid 2>/dev/null | tr -d ' ');"
-    r" comm=$(ps -o comm= -p $pid 2>/dev/null | tr -d ' ');"
+    r" | while read -r gpu pid type mem cmd; do"
+    r' if [ -n "$pid" ] && [ "$pid" != "-" ]; then'
     r' [ "$mem" = "-" ] && mem=0;'
-    r' printf "%s,%s,%s,%s,%s\n" "$pid" "$gpu" "$mem" "$user" "$comm";'
-    r" fi; done"
+    r" ps_line=$(ps -ww -o user:32=,etimes=,args= -p \"$pid\" 2>/dev/null | head -n 1 | tr '\r\n\t' '   ');"
+    r' if [ -n "$ps_line" ]; then'
+    r' printf "%s\n" "$ps_line" | { read -r user etimes fullcmd; printf "%s,%s,%s,%s,%s,%.260s\n" "$pid" "$gpu" "$mem" "$user" "${etimes:-0}" "${fullcmd:-$cmd}"; };'
+    r" else"
+    r" user=$(ps -o user= -p \"$pid\" 2>/dev/null | tr -d ' ');"
+    r' printf "%s,%s,%s,%s,0,%s\n" "$pid" "$gpu" "$mem" "$user" "$cmd";'
+    r" fi; fi; done"
 )
 
 # ── TPU queries (Google Cloud TPU) ───────────────────────────────────────────
 _TPU_CHIP_QUERY = "ls /dev/accel* 2>/dev/null | wc -l"
 _TPU_PROC_QUERY = (
-    "ps -eo pid,user,comm 2>/dev/null"
-    " | awk 'NR>1 && /python/ && !/awk/ {print $1\",0,0,\"$2\",\"$3}'"
+    "ps -ww -eo pid=,user:32=,etimes=,comm=,args= 2>/dev/null"
+    " | awk '$4 ~ /python/ {pid=$1; user=$2; et=$3; $1=$2=$3=$4=\"\"; sub(/^[[:space:]]+/, \"\"); printf \"%s,0,0,%s,%s,%.260s\\n\", pid, user, et, $0}'"
     " | head -10"
 )
 
@@ -94,12 +97,18 @@ _MX_PROC_QUERY = (
     r" | grep -E '^\|[[:space:]]+[0-9]'"
     r" | sed 's/|//g'"
     r" | awk '{print $1, $2, $NF}'"
-    r" | while read gpu_idx pid mem; do"
+    r" | while read -r gpu_idx pid mem; do"
     r' if [ -n "$pid" ]; then'
-    r" user=$(ps -o user= -p $pid 2>/dev/null | tr -d ' ');"
-    r' printf "%s,%s,%s,%s\n" "$gpu_idx" "$pid" "$mem" "$user";'
-    r" fi; done"
+    r" ps_line=$(ps -ww -o user:32=,etimes=,args= -p \"$pid\" 2>/dev/null | head -n 1 | tr '\r\n\t' '   ');"
+    r' if [ -n "$ps_line" ]; then'
+    r' printf "%s\n" "$ps_line" | { read -r user etimes fullcmd; printf "%s,%s,%s,%s,%s,%.260s\n" "$gpu_idx" "$pid" "$mem" "$user" "${etimes:-0}" "$fullcmd"; };'
+    r" else"
+    r" user=$(ps -o user= -p \"$pid\" 2>/dev/null | tr -d ' ');"
+    r' printf "%s,%s,%s,%s,0,\n" "$gpu_idx" "$pid" "$mem" "$user";'
+    r" fi; fi; done"
 )
+
+_UNIFIED_SPLIT = "===GNVITOP_SYS_SPLIT==="
 
 # ── Auto-detect: try nvidia-smi first, fall back to mx-smi ───────────────────
 # Output begins with "NVIDIA\n" or "MX\n" so the parser knows which format follows
@@ -475,6 +484,10 @@ def _normalize_webhook_config(cfg):
         ephemeral_warn_hours = max(float(ev.get("ephemeral_warn_hours") if ev.get("ephemeral_warn_hours") is not None else 2.0), 0.1)
     except (TypeError, ValueError):
         ephemeral_warn_hours = 2.0
+    try:
+        gpu_hang_minutes = max(float(ev.get("gpu_hang_minutes") if ev.get("gpu_hang_minutes") is not None else 20.0), 1.0)
+    except (TypeError, ValueError):
+        gpu_hang_minutes = 20.0
 
     raw_headers = src.get("webhook_headers")
     headers = {}
@@ -517,6 +530,8 @@ def _normalize_webhook_config(cfg):
             "gpu_overheat_c": gpu_overheat_c,
             "ephemeral_expiring": bool(ev.get("ephemeral_expiring", True)),
             "ephemeral_warn_hours": ephemeral_warn_hours,
+            "gpu_hang": bool(ev.get("gpu_hang", True)),
+            "gpu_hang_minutes": gpu_hang_minutes,
         },
     }
 
@@ -929,21 +944,34 @@ def _build_mx_gpus(output):
     return gpus
 
 
+def _parse_elapsed_and_cmd(tail_parts):
+    """Extract (elapsed_seconds, command) from trailing CSV parts (5-col legacy or 6-col)."""
+    if not tail_parts:
+        return None, ""
+    if len(tail_parts) >= 2 and tail_parts[0].strip().isdigit():
+        return int(tail_parts[0].strip()), tail_parts[1].strip()
+    return None, ",".join(tail_parts).strip()
+
+
 def _attach_mx_processes(gpus, proc_output):
-    """Parse mx-smi process output (gpu_idx,pid,mem,user,exp) and attach to GPUs."""
+    """Parse mx-smi process output (gpu_idx,pid,mem,user[,etimes,cmd]) and attach to GPUs."""
     gpu_by_index = {g["index"]: g for g in gpus}
     for line in proc_output.split("\n"):
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 4 and parts[0].isdigit():
-            user = parts[3] if parts[3] else "unknown"
+        if not line.strip():
+            continue
+        parts = line.split(",", 5)
+        if len(parts) >= 4 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
+            user = parts[3].strip() or "unknown"
             if user in SYSTEM_USERS:
                 continue
-            gpu_idx = int(parts[0])
+            gpu_idx = int(parts[0].strip())
+            elapsed_s, full_cmd = _parse_elapsed_and_cmd(parts[4:])
             proc = {
-                "pid": int(parts[1]),
-                "gpu_memory_mb": float(parts[2]) if parts[2] else 0,
+                "pid": int(parts[1].strip()),
+                "gpu_memory_mb": float(parts[2].strip()) if parts[2].strip() else 0,
                 "user": user,
-                "command": "",
+                "elapsed_seconds": elapsed_s,
+                "command": full_cmd,
             }
             if gpu_idx in gpu_by_index:
                 gpu_by_index[gpu_idx]["processes"].append(proc)
@@ -989,21 +1017,23 @@ def _attach_tpu_processes(gpus, proc_output):
     if not gpus or not proc_output.strip():
         return
     for line in proc_output.strip().split("\n"):
-        parts = [p.strip() for p in line.split(",")]
+        parts = line.split(",", 5)
         if len(parts) < 4:
             continue
         try:
-            pid = int(parts[0])
+            pid = int(parts[0].strip())
         except ValueError:
             continue
-        user = parts[3] if len(parts) > 3 else "unknown"
+        user = parts[3].strip() if len(parts) > 3 and parts[3].strip() else "unknown"
         if user in SYSTEM_USERS:
             continue
+        elapsed_s, full_cmd = _parse_elapsed_and_cmd(parts[4:])
         proc = {
             "pid": pid,
             "gpu_memory_mb": 0,
             "user": user,
-            "command": parts[4] if len(parts) > 4 else "",
+            "elapsed_seconds": elapsed_s,
+            "command": full_cmd,
         }
         gpus[0]["processes"].append(proc)
 
@@ -1402,11 +1432,232 @@ def _make_ssh_client(hostname, port, user, identity_file, password=None, sock=No
         raise original_error
 
 
-def query_gpu(host_info, hosts_by_alias=None, metrics=None):
-    """SSH into a host and query GPU information (single round trip).
+def _resolve_jump_info(host_info, hosts_by_alias):
+    proxy_alias = host_info.get("proxy_jump")
+    if not proxy_alias:
+        return None
+    return (hosts_by_alias or {}).get(proxy_alias) or {
+        "alias": proxy_alias,
+        "hostname": proxy_alias,
+        "user": None,
+        "port": 22,
+        "identity_file": None,
+        "password": None,
+    }
 
-    hosts_by_alias: dict of alias -> host_info for resolving ProxyJump targets.
-    """
+
+def _pool_conn_key(host_info, hosts_by_alias=None):
+    jump = _resolve_jump_info(host_info, hosts_by_alias)
+    jump_sig = None
+    if jump:
+        jump_sig = (
+            jump.get("hostname") or jump.get("alias"),
+            jump.get("port", 22),
+            jump.get("user"),
+            jump.get("identity_file"),
+            jump.get("password"),
+        )
+    return (
+        host_info.get("alias"),
+        host_info.get("hostname") or host_info.get("alias"),
+        host_info.get("port", 22),
+        host_info.get("user"),
+        host_info.get("identity_file"),
+        host_info.get("password"),
+        host_info.get("proxy_command"),
+        jump_sig,
+    )
+
+
+def _open_host_ssh_session(host_info, hosts_by_alias=None):
+    """Open (client, jump_client) for host_info with keepalive enabled."""
+    alias = host_info["alias"]
+    hostname = host_info.get("hostname") or alias
+    port = host_info.get("port", 22)
+    user = host_info.get("user")
+    jump_client = None
+    sock = None
+    try:
+        jump_info = _resolve_jump_info(host_info, hosts_by_alias)
+        proxy_cmd = host_info.get("proxy_command")
+        if jump_info:
+            jump_host = jump_info.get("hostname") or jump_info["alias"]
+            jump_client = _make_ssh_client(
+                jump_host,
+                jump_info.get("port", 22),
+                jump_info.get("user"),
+                jump_info.get("identity_file"),
+                jump_info.get("password"),
+            )
+            jt = jump_client.get_transport()
+            if jt is not None:
+                jt.set_keepalive(25)
+                sock = jt.open_channel("direct-tcpip", (hostname, port), ("", 0))
+        elif proxy_cmd:
+            cmd = proxy_cmd.replace("%h", hostname).replace("%p", str(port))
+            sock = paramiko.ProxyCommand(cmd)
+
+        client = _make_ssh_client(
+            hostname, port, user, host_info.get("identity_file"),
+            host_info.get("password"), sock=sock,
+        )
+        tr = client.get_transport()
+        if tr is not None:
+            tr.set_keepalive(25)
+        return client, jump_client
+    except Exception:
+        if jump_client is not None:
+            try:
+                jump_client.close()
+            except Exception:
+                pass
+        raise
+
+
+def _close_ssh_pair(client, jump_client):
+    for c in (client, jump_client):
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+def _is_ssh_pair_alive(client, jump_client):
+    if client is None:
+        return False
+    tr = client.get_transport()
+    if tr is None or not tr.is_active():
+        return False
+    if jump_client is not None:
+        jt = jump_client.get_transport()
+        if jt is None or not jt.is_active():
+            return False
+    return True
+
+
+class SshConnectionPool:
+    """Thread-safe persistent SSH connection pool with transparent auto-reconnect."""
+
+    def __init__(self):
+        self._map_lock = threading.Lock()
+        self._entries = {}  # alias -> dict(lock, key, client, jump_client, last_used)
+
+    def _get_entry(self, alias):
+        with self._map_lock:
+            entry = self._entries.get(alias)
+            if entry is None:
+                entry = {
+                    "lock": threading.Lock(),
+                    "key": None,
+                    "client": None,
+                    "jump_client": None,
+                    "last_used": 0.0,
+                }
+                self._entries[alias] = entry
+            return entry
+
+    def exec_command(self, host_info, command, hosts_by_alias=None, timeout=SSH_TIMEOUT, stdin_data=None, use_pool=True):
+        """Execute remote shell command and return (exit_code, stdout_str, stderr_str)."""
+        if not use_pool:
+            client, jump_client = _open_host_ssh_session(host_info, hosts_by_alias)
+            try:
+                stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+                if stdin_data is not None:
+                    stdin.write(stdin_data)
+                    stdin.flush()
+                    stdin.channel.shutdown_write()
+                out = stdout.read().decode("utf-8", errors="replace")
+                err = stderr.read().decode("utf-8", errors="replace")
+                rc = stdout.channel.recv_exit_status()
+                return rc, out, err
+            finally:
+                _close_ssh_pair(client, jump_client)
+
+        alias = host_info["alias"]
+        wanted_key = _pool_conn_key(host_info, hosts_by_alias)
+        entry = self._get_entry(alias)
+
+        with entry["lock"]:
+            reused = False
+            if entry["key"] == wanted_key and _is_ssh_pair_alive(entry["client"], entry["jump_client"]):
+                reused = True
+            else:
+                _close_ssh_pair(entry["client"], entry["jump_client"])
+                entry["client"], entry["jump_client"] = None, None
+                entry["client"], entry["jump_client"] = _open_host_ssh_session(host_info, hosts_by_alias)
+                entry["key"] = wanted_key
+
+            try:
+                stdin, stdout, stderr = entry["client"].exec_command(command, timeout=timeout)
+                if stdin_data is not None:
+                    stdin.write(stdin_data)
+                    stdin.flush()
+                    stdin.channel.shutdown_write()
+                out = stdout.read().decode("utf-8", errors="replace")
+                err = stderr.read().decode("utf-8", errors="replace")
+                rc = stdout.channel.recv_exit_status()
+                entry["last_used"] = time.time()
+                return rc, out, err
+            except (paramiko.SSHException, EOFError, OSError):
+                _close_ssh_pair(entry["client"], entry["jump_client"])
+                entry["client"], entry["jump_client"] = None, None
+                if not reused:
+                    raise
+                # Cached connection dropped mid-flight: transparently reconnect once
+                entry["client"], entry["jump_client"] = _open_host_ssh_session(host_info, hosts_by_alias)
+                entry["key"] = wanted_key
+                stdin, stdout, stderr = entry["client"].exec_command(command, timeout=timeout)
+                if stdin_data is not None:
+                    stdin.write(stdin_data)
+                    stdin.flush()
+                    stdin.channel.shutdown_write()
+                out = stdout.read().decode("utf-8", errors="replace")
+                err = stderr.read().decode("utf-8", errors="replace")
+                rc = stdout.channel.recv_exit_status()
+                entry["last_used"] = time.time()
+                return rc, out, err
+
+    def prune(self, active_hosts):
+        """Close pooled sessions for removed, disabled, or reconfigured hosts."""
+        hosts_by_alias = {h["alias"]: h for h in active_hosts if h.get("alias")}
+        valid_keys = {
+            h["alias"]: _pool_conn_key(h, hosts_by_alias)
+            for h in active_hosts
+            if h.get("alias") and h.get("enabled", True)
+        }
+        to_close = []
+        with self._map_lock:
+            for alias, entry in list(self._entries.items()):
+                if alias not in valid_keys or (entry["key"] is not None and entry["key"] != valid_keys[alias]):
+                    self._entries.pop(alias, None)
+                    to_close.append(entry)
+        for entry in to_close:
+            with entry["lock"]:
+                _close_ssh_pair(entry["client"], entry["jump_client"])
+                entry["client"], entry["jump_client"] = None, None
+
+
+ssh_pool = SshConnectionPool()
+
+
+def _build_unified_probe_cmd(metrics, disk_path=DEFAULT_DISK_PATH):
+    """Combine system metrics and accelerator telemetry into a single remote bash execution."""
+    want_sys = bool(metrics.get("cpu") or metrics.get("memory") or metrics.get("disk"))
+    want_gpu = bool(metrics.get("gpu"))
+    parts = []
+    if want_sys:
+        parts.append(f"export GNVITOP_DISK_PATH={shlex.quote(_normalize_disk_path(disk_path))}")
+        parts.append(SYSTEM_CMD.strip())
+    parts.append(f"echo '{_UNIFIED_SPLIT}'")
+    if want_gpu:
+        parts.append(COMBINED_CMD)
+    inner = "\n".join(parts)
+    return "bash -c " + shlex.quote(inner)
+
+
+def query_gpu(host_info, hosts_by_alias=None, metrics=None, use_pool=True):
+    """SSH into a host and query system + GPU information in a single round trip."""
     alias = host_info["alias"]
     hostname = host_info["hostname"] or alias
     user = host_info["user"]
@@ -1425,51 +1676,22 @@ def query_gpu(host_info, hosts_by_alias=None, metrics=None):
         "system": {},
     }
 
-    jump_client = None
     try:
-        sock = None
-        proxy_alias = host_info.get("proxy_jump")
-        proxy_cmd = host_info.get("proxy_command")
-        if proxy_alias:
-            # Resolve jump host info
-            jump_info = (hosts_by_alias or {}).get(proxy_alias) or {
-                "alias": proxy_alias,
-                "hostname": proxy_alias,
-                "user": None,
-                "port": 22,
-                "identity_file": None,
-            }
-            jump_host = jump_info.get("hostname") or proxy_alias
-            jump_port = jump_info.get("port", 22)
-            jump_user = jump_info.get("user")
-            jump_key = jump_info.get("identity_file")
-            jump_password = jump_info.get("password")
-            jump_client = _make_ssh_client(jump_host, jump_port, jump_user, jump_key, jump_password)
-            sock = jump_client.get_transport().open_channel(
-                "direct-tcpip", (hostname, port), ("", 0)
-            )
-        elif proxy_cmd:
-            # ProxyCommand: execute the command and use its stdio as socket
-            cmd = proxy_cmd.replace("%h", hostname).replace("%p", str(port))
-            sock = paramiko.ProxyCommand(cmd)
-
-        client = _make_ssh_client(
-            hostname, port, user, host_info.get("identity_file"),
-            host_info.get("password"), sock=sock,
+        unified_cmd = _build_unified_probe_cmd(metrics, disk_path)
+        _, raw_output, _ = ssh_pool.exec_command(
+            host_info, unified_cmd, hosts_by_alias=hosts_by_alias, timeout=SSH_TIMEOUT, use_pool=use_pool
         )
+        if _UNIFIED_SPLIT in raw_output:
+            sys_out, gpu_raw = raw_output.split(_UNIFIED_SPLIT, 1)
+        else:
+            sys_out, gpu_raw = "", raw_output
 
-        result["system"] = _query_remote_system(client, metrics, disk_path)
+        result["system"] = _filter_system_metrics(_parse_system_output(sys_out), metrics)
         if not metrics.get("gpu"):
             result["status"] = "ok"
-            client.close()
             return result
 
-        # Single exec_command for both GPU stats and process info
-        # Wrap in bash -c to avoid issues with non-bash login shells (e.g. fish)
-        _, stdout, _ = client.exec_command("bash -c " + shlex.quote(COMBINED_CMD), timeout=SSH_TIMEOUT)
-        output = stdout.read().decode("utf-8").strip()
-        client.close()
-
+        output = gpu_raw.strip()
         gpu_part, proc_part, vendor = _parse_combined_output(output)
 
         if not gpu_part:
@@ -1506,31 +1728,29 @@ def query_gpu(host_info, hosts_by_alias=None, metrics=None):
         result["error"] = f"Connection failed: {e}"
     except Exception as e:
         result["error"] = f"{type(e).__name__}: {e}"
-    finally:
-        if jump_client:
-            try:
-                jump_client.close()
-            except Exception:
-                pass
 
     return result
 
 
 def _attach_processes(gpus, proc_output):
-    """Parse process output and attach to matching GPUs (skip system users)."""
+    """Parse process output (pid,gpu,mem,user[,etimes,full_cmd]) and attach to matching GPUs."""
     gpu_by_index = {g["index"]: g for g in gpus}
     for line in proc_output.split("\n"):
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 4 and parts[0].isdigit():
-            user = parts[3] if parts[3] else "unknown"
+        if not line.strip():
+            continue
+        parts = line.split(",", 5)
+        if len(parts) >= 4 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
+            user = parts[3].strip() if parts[3].strip() else "unknown"
             if user in SYSTEM_USERS:
                 continue
-            gpu_idx = int(parts[1])
+            gpu_idx = int(parts[1].strip())
+            elapsed_s, full_cmd = _parse_elapsed_and_cmd(parts[4:])
             proc = {
-                "pid": int(parts[0]),
-                "gpu_memory_mb": float(parts[2]) if parts[2] else 0,
+                "pid": int(parts[0].strip()),
+                "gpu_memory_mb": float(parts[2].strip()) if parts[2].strip() else 0,
                 "user": user,
-                "command": parts[4] if len(parts) >= 5 else "",
+                "elapsed_seconds": elapsed_s,
+                "command": full_cmd,
             }
             if gpu_idx in gpu_by_index:
                 gpu_by_index[gpu_idx]["processes"].append(proc)
@@ -1614,6 +1834,41 @@ def _sort_results(results):
         x["alias"],
     ))
     return results
+
+
+_gpu_stall_since = {}  # (alias, gpu_idx) -> epoch_ts when 0% util + >=1GB VRAM started
+_gpu_stall_lock = threading.Lock()
+
+
+def _annotate_gpu_hang_status(host_result, hang_minutes=20.0, now_ts=None):
+    """Track continuous 0%-utilization duration for GPUs holding >= 1 GB process memory."""
+    if not host_result or host_result.get("status") != "ok":
+        return host_result
+    alias = host_result.get("alias")
+    if not alias:
+        return host_result
+    now = time.time() if now_ts is None else now_ts
+    threshold_secs = max(60, int(float(hang_minutes or 20.0) * 60))
+    with _gpu_stall_lock:
+        for gpu in (host_result.get("gpus") or []):
+            idx = gpu.get("index")
+            if idx is None:
+                continue
+            procs = gpu.get("processes") or []
+            used_mb = gpu.get("memory_used_mb") or 0
+            util = gpu.get("gpu_utilization_pct")
+            is_stalled_busy = bool(procs) and used_mb >= 1024 and (util is not None and 0 <= util <= 1)
+            key = (alias, idx)
+            if is_stalled_busy:
+                started = _gpu_stall_since.setdefault(key, now)
+                stalled_secs = max(0, int(now - started))
+                gpu["stalled_seconds"] = stalled_secs
+                gpu["suspected_hang"] = stalled_secs >= threshold_secs
+            else:
+                _gpu_stall_since.pop(key, None)
+                gpu["stalled_seconds"] = 0
+                gpu["suspected_hang"] = False
+    return host_result
 
 
 def _enrich_host_result(result, host_cfg=None, local_agent_cfg=None):
@@ -1778,6 +2033,7 @@ def _collect_query_hosts():
             hosts.append(h)
             hosts_by_alias[h["alias"]] = h
     local_agent = (payload.get("agent_config") or {}).get("local_agent")
+    hang_minutes = (((payload.get("webhook_config") or {}).get("events") or {}).get("gpu_hang_minutes")) or 20.0
     return (
         payload["monitor_local"],
         payload["metrics"],
@@ -1785,6 +2041,7 @@ def _collect_query_hosts():
         hosts,
         hosts_by_alias,
         local_agent,
+        hang_minutes,
     )
 
 
@@ -1794,7 +2051,7 @@ def iter_gpu_results():
     Single code path shared by the cached fetch and the SSE stream. When fully
     consumed, records history for the pass.
     """
-    monitor_local, metrics, local_disk_path, hosts, hosts_by_alias, local_agent = _collect_query_hosts()
+    monitor_local, metrics, local_disk_path, hosts, hosts_by_alias, local_agent, hang_minutes = _collect_query_hosts()
     results = []
     with ThreadPoolExecutor(max_workers=20) as executor:
         futures = {}
@@ -1805,6 +2062,7 @@ def iter_gpu_results():
         for future in as_completed(futures):
             cfg_host = futures[future]
             raw_result = future.result()
+            _annotate_gpu_hang_status(raw_result, hang_minutes=hang_minutes)
             host_result = _enrich_host_result(raw_result, cfg_host, local_agent)
             results.append(host_result)
             yield host_result
@@ -2049,7 +2307,7 @@ def _connecting_placeholder(host, local_agent=None, is_local=False):
     return _enrich_host_result(base, host, local_agent)
 
 
-def _probe_selected_hosts_async(version, probe_local, dirty_hosts, hosts_by_alias, metrics, local_disk_path, local_agent):
+def _probe_selected_hosts_async(version, probe_local, dirty_hosts, hosts_by_alias, metrics, local_disk_path, local_agent, hang_minutes=20.0):
     """Probe only newly added or modified hosts immediately and patch cache in-place."""
     if not probe_local and not dirty_hosts:
         return
@@ -2079,6 +2337,7 @@ def _probe_selected_hosts_async(version, probe_local, dirty_hosts, hosts_by_alia
                         "system": {},
                         "is_local": cfg_host is None,
                     }
+                _annotate_gpu_hang_status(raw_res, hang_minutes=hang_minutes)
                 enriched = _enrich_host_result(raw_res, cfg_host, local_agent)
                 probed_results.append(enriched)
                 with cache_lock:
@@ -2171,8 +2430,11 @@ def _reconcile_cache_after_config_change(prev_payload, new_payload):
         cache["data"] = _sort_results(reconciled)
         cache["last_update"] = time.time()
 
+    hang_minutes = (((new_payload.get("webhook_config") or {}).get("events") or {}).get("gpu_hang_minutes")) or 20.0
+    ssh_pool.prune(new_payload["hosts"])
     _probe_selected_hosts_async(
-        version, probe_local, dirty_hosts, hosts_by_alias, metrics, local_disk_path, local_agent
+        version, probe_local, dirty_hosts, hosts_by_alias, metrics, local_disk_path, local_agent,
+        hang_minutes=hang_minutes,
     )
 
 
@@ -2442,7 +2704,7 @@ def api_test_host():
     # A test always probes GPUs, even if the host's GPU metric is disabled.
     normalized["metrics"] = {**_normalize_metrics(normalized.get("metrics")), "gpu": True}
     hosts_by_alias = {h["alias"]: h for h in load_server_config()}
-    return jsonify(query_gpu(normalized, hosts_by_alias))
+    return jsonify(query_gpu(normalized, hosts_by_alias, use_pool=False))
 
 
 @app.route("/api/history")
@@ -2481,11 +2743,13 @@ def api_refresh_single_host(alias):
     cfg = load_config_payload()
     local_agent = (cfg.get("agent_config") or {}).get("local_agent")
     metrics = cfg.get("metrics") or DEFAULT_METRICS
+    hang_minutes = (((cfg.get("webhook_config") or {}).get("events") or {}).get("gpu_hang_minutes")) or 20.0
     with cache_lock:
         start_version = _config_version
 
     if alias == "localhost" and cfg.get("monitor_local", True):
         raw = query_local_gpu(metrics, cfg.get("local_disk_path", DEFAULT_DISK_PATH))
+        _annotate_gpu_hang_status(raw, hang_minutes=hang_minutes)
         enriched = _enrich_host_result(raw, None, local_agent)
     else:
         enabled_hosts = [h for h in cfg["hosts"] if h.get("enabled", True)]
@@ -2494,6 +2758,7 @@ def api_refresh_single_host(alias):
         if not target:
             return jsonify({"error": f"host '{alias}' not found or disabled"}), 404
         raw = query_gpu(target, hosts_by_alias, metrics)
+        _annotate_gpu_hang_status(raw, hang_minutes=hang_minutes)
         enriched = _enrich_host_result(raw, target, local_agent)
 
     with cache_lock:
@@ -2666,3 +2931,31 @@ def api_notify_send():
         tags=body.get("tags"),
     )
     return jsonify({"ok": ok, "detail": detail}), (200 if ok else 400)
+
+
+# ── SSH Passwordless Mesh Matrix & One-Click Provisioning Endpoints ───────────
+from .ssh_mesh import probe_ssh_mesh, provision_ssh_trust
+
+
+@app.route("/api/ssh-mesh/probe", methods=["POST"])
+def api_ssh_mesh_probe():
+    body = request.get_json(silent=True) or {}
+    scope = str(body.get("scope") or "master").strip()
+    if scope not in ("master", "same_zone", "all"):
+        scope = "master"
+    source_filter = body.get("sources") if isinstance(body.get("sources"), list) else None
+    cfg = load_config_payload()
+    data = probe_ssh_mesh(cfg, ssh_pool.exec_command, scope=scope, source_filter=source_filter)
+    return jsonify(data)
+
+
+@app.route("/api/ssh-mesh/provision", methods=["POST"])
+def api_ssh_mesh_provision():
+    body = request.get_json(silent=True) or {}
+    pairs = body.get("pairs")
+    if not isinstance(pairs, list) or not pairs:
+        return jsonify({"ok": False, "error": "pairs list is required"}), 400
+    sync_ssh_config = bool(body.get("sync_ssh_config", True))
+    cfg = load_config_payload()
+    res = provision_ssh_trust(cfg, pairs, ssh_pool.exec_command, sync_ssh_config=sync_ssh_config)
+    return jsonify(res), (200 if res.get("ok") else 400)

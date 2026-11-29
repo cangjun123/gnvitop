@@ -109,7 +109,7 @@ def _ensure_optional_test_deps():
 
 _ensure_optional_test_deps()
 
-from gnvitop import notifier, prompt_builder, server  # noqa: E402
+from gnvitop import notifier, prompt_builder, server, ssh_mesh  # noqa: E402
 
 
 class PromptBuilderTests(unittest.TestCase):
@@ -563,6 +563,279 @@ class ServerConfigAndCacheReconcileTests(unittest.TestCase):
                 self.assertEqual(test_resp.status_code, 200)
                 wh_used = mock_send.call_args[0][0]
                 self.assertEqual(wh_used["ntfy_token"], "tk_my_token")
+
+
+class Phase2PoolHangAndSshMeshTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        server._gpu_stall_since.clear()
+
+    def test_ssh_connection_pool_reuse_reconnect_and_prune(self):
+        pool = server.SshConnectionPool()
+        created = []
+
+        class _FakeChannel:
+            def __init__(self, rc=0):
+                self._rc = rc
+                self.writes_closed = False
+
+            def recv_exit_status(self):
+                return self._rc
+
+            def shutdown_write(self):
+                self.writes_closed = True
+
+        class _FakeStream:
+            def __init__(self, data=b"", rc=0):
+                self._data = data
+                self.channel = _FakeChannel(rc=rc)
+                self.written = []
+
+            def read(self):
+                return self._data
+
+            def write(self, s):
+                self.written.append(s)
+
+            def flush(self):
+                pass
+
+        class _FakeTransport:
+            def __init__(self, active=True):
+                self.active = active
+                self.keepalive = None
+
+            def is_active(self):
+                return self.active
+
+            def set_keepalive(self, secs):
+                self.keepalive = secs
+
+        class _FakeClient:
+            def __init__(self, fail_first_exec=False):
+                self.transport = _FakeTransport(True)
+                self.closed = False
+                self.exec_calls = 0
+                self.fail_next = fail_first_exec
+
+            def get_transport(self):
+                return self.transport
+
+            def exec_command(self, cmd, timeout=None):
+                self.exec_calls += 1
+                if self.fail_next:
+                    self.fail_next = False
+                    raise server.paramiko.SSHException("stale channel")
+                return (
+                    _FakeStream(),
+                    _FakeStream(f"ok:{self.exec_calls}:{cmd}".encode("utf-8"), rc=0),
+                    _FakeStream(b""),
+                )
+
+            def close(self):
+                self.closed = True
+                self.transport.active = False
+
+        def fake_open(host_info, hosts_by_alias=None):
+            c = _FakeClient()
+            created.append(c)
+            return c, None
+
+        host = {"alias": "srv-1", "hostname": "10.0.0.11", "port": 22, "user": "root", "enabled": True}
+        with patch.object(server, "_open_host_ssh_session", side_effect=fake_open):
+            # 1st call opens connection
+            rc1, out1, _ = pool.exec_command(host, "cmd1")
+            self.assertEqual(rc1, 0)
+            self.assertEqual(out1, "ok:1:cmd1")
+            self.assertEqual(len(created), 1)
+
+            # 2nd call reuses existing live client without opening a new session
+            rc2, out2, _ = pool.exec_command(host, "cmd2")
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2, "ok:2:cmd2")
+            self.assertEqual(len(created), 1)
+
+            # Simulate cached connection dropping mid-command -> transparent single reconnect
+            created[0].fail_next = True
+            rc3, out3, _ = pool.exec_command(host, "cmd3")
+            self.assertEqual(rc3, 0)
+            self.assertEqual(out3, "ok:1:cmd3")
+            self.assertEqual(len(created), 2)
+            self.assertTrue(created[0].closed)
+
+            # Changing port or removing host prunes and closes pooled session
+            pool.prune([{"alias": "srv-1", "hostname": "10.0.0.11", "port": 2222, "user": "root", "enabled": True}])
+            self.assertTrue(created[1].closed)
+
+    def test_unified_probe_and_6col_process_parser_with_commas(self):
+        sys_json = json.dumps({
+            "cpu": {"cores": 32, "usage_pct": 18.5},
+            "memory": {"total_bytes": 137438953472, "available_bytes": 103079215104, "usage_pct": 25.0},
+            "disk": {"path": "/data", "total_bytes": 1099511627776, "free_bytes": 549755813888, "usage_pct": 50.0},
+        })
+        fake_raw = (
+            f"{sys_json}\n"
+            f"{server._UNIFIED_SPLIT}\n"
+            "NVIDIA\n"
+            "0, NVIDIA A100-SXM4-80GB, 81920, 42100, 39820, 95, 62\n"
+            "1, NVIDIA A100-SXM4-80GB, 81920, 12400, 69520, 0, 44\n"
+            "---SEP---\n"
+            "10501,0,42000,alice,7325,python train.py --gpus 0,1 --lr 1e-4\n"
+            "20888,1,12288,bob,python legacy_5col.py\n"
+        )
+        host = {"alias": "gpu-node", "hostname": "10.0.0.5", "user": "alice", "port": 22, "disk_path": "/data"}
+        with patch.object(server.ssh_pool, "exec_command", return_value=(0, fake_raw, "")) as mock_exec:
+            res = server.query_gpu(host)
+
+        # Exactly 1 SSH exec_command round-trip per host!
+        self.assertEqual(mock_exec.call_count, 1)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["system"]["cpu"]["cores"], 32)
+        self.assertEqual(res["system"]["disk"]["path"], "/data")
+        self.assertEqual(len(res["gpus"]), 2)
+
+        p0 = res["gpus"][0]["processes"][0]
+        self.assertEqual(p0["pid"], 10501)
+        self.assertEqual(p0["user"], "alice")
+        self.assertEqual(p0["elapsed_seconds"], 7325)
+        self.assertEqual(p0["command"], "python train.py --gpus 0,1 --lr 1e-4")
+
+        # Legacy 5-column fallback remains intact
+        p1 = res["gpus"][1]["processes"][0]
+        self.assertEqual(p1["pid"], 20888)
+        self.assertIsNone(p1["elapsed_seconds"])
+        self.assertEqual(p1["command"], "python legacy_5col.py")
+
+    def test_gpu_hang_annotation_and_notifier_alert(self):
+        t0 = 1796000000.0
+        sample = {
+            "alias": "train-node",
+            "status": "ok",
+            "gpus": [
+                {
+                    "index": 0,
+                    "name": "H100",
+                    "memory_total_mb": 81920,
+                    "memory_used_mb": 32768,
+                    "memory_free_mb": 49152,
+                    "gpu_utilization_pct": 0.0,
+                    "processes": [
+                        {
+                            "pid": 9001,
+                            "user": "alice",
+                            "gpu_memory_mb": 32000,
+                            "elapsed_seconds": 3600,
+                            "command": "torchrun --nproc_per_node=4 pretrain.py",
+                        }
+                    ],
+                }
+            ],
+        }
+        def fake_sender(wh, title, message, event_type="manual", **kw):
+            sent.append((event_type, title, message))
+            return True, "ok"
+
+        sent = []
+        mon = notifier.NotificationMonitor(sender=fake_sender)
+        cfg = {
+            "hosts": [{"alias": "train-node"}],
+            "webhook_config": {
+                "enabled": True,
+                "cooldown_minutes": 30,
+                "events": {"gpu_idle": False, "gpu_hang": True, "gpu_hang_minutes": 20.0},
+            },
+        }
+
+        # At t0: first stalled sample -> not yet suspected_hang, no alert
+        server._annotate_gpu_hang_status(sample, hang_minutes=20.0, now_ts=t0)
+        self.assertFalse(sample["gpus"][0]["suspected_hang"])
+        self.assertEqual(sample["gpus"][0]["stalled_seconds"], 0)
+        mon.evaluate([sample], cfg, now_ts=t0)
+        self.assertEqual(sent, [])
+
+        # 21 minutes later still at 0% util + 32 GB VRAM -> flagged as suspected_hang & alert sent
+        server._annotate_gpu_hang_status(sample, hang_minutes=20.0, now_ts=t0 + 21 * 60)
+        self.assertTrue(sample["gpus"][0]["suspected_hang"])
+        self.assertEqual(sample["gpus"][0]["stalled_seconds"], 21 * 60)
+        mon.evaluate([sample], cfg, now_ts=t0 + 21 * 60)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "gpu_hang")
+        self.assertIn("疑似卡死", sent[0][1])
+        self.assertIn("torchrun", sent[0][2])
+
+        # Once utilization recovers, hang flag clears immediately
+        sample["gpus"][0]["gpu_utilization_pct"] = 88.0
+        server._annotate_gpu_hang_status(sample, hang_minutes=20.0, now_ts=t0 + 22 * 60)
+        self.assertFalse(sample["gpus"][0]["suspected_hang"])
+        self.assertEqual(sample["gpus"][0]["stalled_seconds"], 0)
+
+    def test_ssh_mesh_lan_resolution_managed_config_probe_and_provision(self):
+        src_a = {"alias": "srv-a1", "hostname": "100.64.0.1", "lan_ip": "192.168.10.11", "zone": "机房A"}
+        dst_a = {"alias": "srv-a2", "hostname": "100.64.0.2", "lan_ip": "192.168.10.12", "zone": "机房A", "port": 2222, "user": "ubuntu"}
+        dst_b = {"alias": "srv-b1", "hostname": "100.64.0.9", "lan_ip": "192.168.20.9", "zone": "机房B", "port": 22, "user": "root"}
+
+        # Same non-ephemeral zone prefers lan_ip; cross-zone uses hostname (Tailscale/public)
+        h_same, p_same, u_same, _ = ssh_mesh.resolve_target_for_source(src_a, dst_a)
+        self.assertEqual((h_same, p_same, u_same), ("192.168.10.12", 2222, "ubuntu"))
+        h_cross, p_cross, u_cross, _ = ssh_mesh.resolve_target_for_source(src_a, dst_b)
+        self.assertEqual((h_cross, p_cross, u_cross), ("100.64.0.9", 22, "root"))
+
+        # Managed ~/.ssh/config block upsert preserves user custom config and updates idempotently
+        hand_written = "Host github.com\n    User git\n"
+        b1 = ssh_mesh.format_ssh_host_block("srv-a2", "192.168.10.12", port=2222, user="ubuntu")
+        merged1 = ssh_mesh.upsert_managed_ssh_config_text(hand_written, {"srv-a2": b1})
+        self.assertIn("Host github.com", merged1)
+        self.assertIn("HostName 192.168.10.12", merged1)
+        self.assertIn("Port 2222", merged1)
+
+        b2 = ssh_mesh.format_ssh_host_block("srv-a2", "192.168.10.99", port=22, user="ubuntu")
+        merged2 = ssh_mesh.upsert_managed_ssh_config_text(merged1, {"srv-a2": b2})
+        self.assertEqual(merged2.count("# BEGIN GNVITOP MANAGED: srv-a2"), 1)
+        self.assertNotIn("192.168.10.12", merged2)
+        self.assertIn("HostName 192.168.10.99", merged2)
+
+        # Remote-to-remote probe + one-click provisioning flow
+        cfg = {
+            "monitor_local": False,
+            "hosts": [
+                {"alias": "srv-a1", "hostname": "100.64.0.1", "lan_ip": "192.168.10.11", "zone": "机房A", "user": "ubuntu", "port": 22, "enabled": True},
+                {"alias": "srv-a2", "hostname": "100.64.0.2", "lan_ip": "192.168.10.12", "zone": "机房A", "user": "ubuntu", "port": 2222, "enabled": True},
+            ],
+            "agent_config": {"master_host": "srv-a1"},
+        }
+        state = {"authorized": "", "ssh_config": "Host custom\n    HostName 1.2.3.4\n"}
+
+        def fake_ssh_exec(node, cmd, hosts_by_alias=None, timeout=20, stdin_data=None):
+            alias = node["alias"]
+            if "GNVRES|" in cmd:
+                # Probe script running on srv-a1 targeting srv-a2
+                if "ssh-ed25519 AAAAC3NzaTestKey" in state["authorized"] and "Host srv-a2" in state["ssh_config"]:
+                    return 0, "GNVRES|0|alias_ok|ok\n", ""
+                return 0, "GNVRES|0|fail|Permission denied (publickey,password).\n", ""
+            if alias == "srv-a1" and "id_ed25519.pub" in cmd:
+                return 0, "ssh-ed25519 AAAAC3NzaTestKey ubuntu@srv-a1\n", ""
+            if alias == "srv-a2" and "authorized_keys" in cmd:
+                state["authorized"] += (stdin_data or "")
+                return 0, "", ""
+            if alias == "srv-a1" and "cat ~/.ssh/config" in cmd:
+                return 0, state["ssh_config"], ""
+            if alias == "srv-a1" and "cat > ~/.ssh/config" in cmd:
+                state["ssh_config"] = stdin_data or ""
+                return 0, "", ""
+            return 0, "", ""
+
+        initial = ssh_mesh.probe_ssh_mesh(cfg, fake_ssh_exec, scope="master")
+        self.assertEqual(initial["matrix"]["srv-a1"]["srv-a2"]["status"], "auth_needed")
+
+        prov = ssh_mesh.provision_ssh_trust(
+            cfg, [{"source": "srv-a1", "target": "srv-a2"}], fake_ssh_exec, sync_ssh_config=True
+        )
+        self.assertTrue(prov["ok"])
+        self.assertIn("ssh-ed25519 AAAAC3NzaTestKey", state["authorized"])
+        self.assertIn("Host custom", state["ssh_config"])
+        self.assertIn("HostName 192.168.10.12", state["ssh_config"])
+        self.assertEqual(prov["matrix_patch"]["srv-a1"]["srv-a2"]["status"], "alias_ok")
 
 
 if __name__ == "__main__":

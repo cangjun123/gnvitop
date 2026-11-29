@@ -176,6 +176,7 @@ class NotificationMonitor:
         self._gpu_was_busy = {}        # (alias, idx) -> bool (True once observed busy)
         self._disk_low_streaks = {}    # alias -> consecutive low-disk count
         self._overheat_streaks = {}    # (alias, idx) -> consecutive overheat count
+        self._hang_since = {}          # (alias, idx) -> epoch_ts when >=1GB proc + 0% util began
         self._expiring_sent = set()    # (alias, expires_at, bucket)
 
     def reset(self):
@@ -187,6 +188,7 @@ class NotificationMonitor:
             self._gpu_was_busy.clear()
             self._disk_low_streaks.clear()
             self._overheat_streaks.clear()
+            self._hang_since.clear()
             self._expiring_sent.clear()
 
     def _can_fire(self, key, now_ts, cooldown_secs):
@@ -305,6 +307,33 @@ class NotificationMonitor:
                             ))
                     else:
                         self._overheat_streaks[gkey] = 0
+
+                    # Suspected training hang check (process holding >=1GB VRAM with 0% GPU util for >= gpu_hang_minutes)
+                    procs = gpu.get("processes") or []
+                    used_mb = gpu.get("memory_used_mb") or 0
+                    util_pct = gpu.get("gpu_utilization_pct")
+                    is_stalled_busy = bool(procs) and used_mb >= 1024 and (util_pct is not None and 0 <= util_pct <= 1)
+                    if is_stalled_busy:
+                        started = self._hang_since.setdefault(gkey, now)
+                        stalled_secs = max(int(gpu.get("stalled_seconds") or 0), int(now - started))
+                        hang_mins = float(ev.get("gpu_hang_minutes") if ev.get("gpu_hang_minutes") is not None else 20.0)
+                        if ev.get("gpu_hang", True) and stalled_secs >= hang_mins * 60:
+                            if self._can_fire(f"gpu_hang:{alias}:{idx}", now, cooldown_secs):
+                                proc_desc = "；".join(
+                                    f"{p.get('user', '?')}(PID {p.get('pid')}: {(p.get('command') or 'python')[:70]})"
+                                    for p in procs[:3]
+                                )
+                                to_send.append((
+                                    f"训练疑似卡死预警 — {alias}",
+                                    f"{alias} 的 GPU {idx} ({gpu.get('name')}) 显存占用 {used_mb / 1024:.1f} GB，"
+                                    f"但 GPU 利用率已连续 {stalled_secs // 60} 分钟为 0%！\n涉及进程：{proc_desc}",
+                                    "gpu_hang",
+                                    alias,
+                                    4,
+                                    "warning,hourglass",
+                                ))
+                    else:
+                        self._hang_since.pop(gkey, None)
 
                 if newly_idle_gpus:
                     to_send.append((

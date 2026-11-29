@@ -493,6 +493,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     margin-left: 6px;
     font-weight: 500;
   }
+  .gpu-hang-tag {
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 5px;
+    background: var(--warning-bg);
+    border: 1px solid rgba(250, 204, 21, 0.45);
+    color: var(--warning-text);
+    margin-left: 6px;
+    font-weight: 600;
+    cursor: help;
+  }
 
   .system-panel {
     padding: 10px 0 12px;
@@ -733,15 +744,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   #ui-tooltip {
     position: fixed;
     background: var(--surface-muted);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-hover);
     border-radius: 8px;
-    padding: 7px 11px;
+    padding: 8px 12px;
     font-size: 12px;
     color: var(--text);
     pointer-events: none;
     z-index: 9999;
-    max-width: 280px;
-    line-height: 1.45;
+    max-width: 460px;
+    line-height: 1.5;
+    white-space: pre-line;
+    word-break: break-word;
     box-shadow: var(--shadow-tooltip);
     opacity: 0;
     transition: opacity 0.14s ease;
@@ -1246,6 +1259,60 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     font-size: 12px;
   }
 
+  /* ── SSH Passwordless Mesh Matrix ── */
+  .mesh-table-wrap {
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-elevated);
+    margin-top: 12px;
+  }
+  .mesh-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .mesh-table th, .mesh-table td {
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    padding: 9px 10px;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .mesh-table th {
+    background: var(--surface-muted);
+    color: var(--text-strong);
+    font-weight: 700;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  .mesh-table td.mesh-row-head {
+    text-align: left;
+    font-weight: 600;
+    color: var(--text-strong);
+    background: var(--surface);
+    position: sticky;
+    left: 0;
+    z-index: 1;
+  }
+  .mesh-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .mesh-pill.clickable { cursor: pointer; transition: transform 0.12s, filter 0.12s; }
+  .mesh-pill.clickable:hover { transform: translateY(-1px); filter: brightness(1.1); }
+  .mesh-pill.st-alias_ok { background: var(--success-bg); color: var(--success-text); border-color: rgba(74,222,128,0.3); }
+  .mesh-pill.st-ip_ok { background: var(--local-bg); color: var(--local-text); border-color: rgba(96,165,250,0.4); }
+  .mesh-pill.st-auth_needed { background: var(--warning-bg); color: var(--warning-text); border-color: rgba(250,204,21,0.4); }
+  .mesh-pill.st-unreachable, .mesh-pill.st-source_offline { background: var(--error-bg); color: var(--error-text); border-color: rgba(248,113,113,0.3); opacity: 0.85; }
+
   /* ── Tab 3 & 4: Scrollable Settings Pages ── */
   .single-scroll-pane {
     flex: 1;
@@ -1439,6 +1506,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div class="manager-body">
       <nav class="manager-nav">
         <button class="nav-tab active" data-tab="servers" onclick="switchManagerTab('servers')">&#128421; 服务器管理</button>
+        <button class="nav-tab" data-tab="mesh" onclick="switchManagerTab('mesh')">&#128273; 免密互通</button>
         <button class="nav-tab" data-tab="agent" onclick="switchManagerTab('agent')">&#129302; Agent 提示词</button>
         <button class="nav-tab" data-tab="notify" onclick="switchManagerTab('notify')">&#128276; 通知 / ntfy</button>
         <button class="nav-tab" data-tab="general" onclick="switchManagerTab('general')">&#127912; 界面与备份</button>
@@ -1449,14 +1517,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="servers-sidebar">
           <div class="servers-sidebar-head">
             <div class="servers-sidebar-btns">
-              <button class="btn-primary" style="flex:1;padding:6px 10px;font-size:12px" onclick="addServerConfig()">+ 新增服务器</button>
-              <button class="btn-secondary" style="padding:6px 10px;font-size:12px" onclick="importSshConfig(false)" data-tip="从 ~/.ssh/config 增量导入服务器">导入 SSH</button>
+              <button class="btn-primary" style="flex:1;padding:6px 8px;font-size:12px" onclick="openQuickSshModal()" data-tip="粘贴 AutoDL / 云平台的一行 ssh 命令与密码，3 秒添加服务器">&#9889; 粘贴命令</button>
+              <button class="btn-secondary" style="padding:6px 8px;font-size:12px" onclick="addServerConfig()">+ 手动</button>
+              <button class="btn-secondary" style="padding:6px 8px;font-size:12px" onclick="importSshConfig(false)" data-tip="从 ~/.ssh/config 增量导入服务器">导入SSH</button>
             </div>
             <input class="f-input" id="srv-list-search" placeholder="筛选服务器名称 / IP / 网段…" oninput="renderServerSidebar()">
           </div>
           <div class="servers-list-scroll" id="srv-sidebar-list"></div>
         </div>
         <div class="servers-detail" id="srv-detail-pane"></div>
+      </section>
+
+      <!-- Tab 1.5: SSH Passwordless Mesh Matrix -->
+      <section class="manager-pane" id="pane-mesh">
+        <div class="single-scroll-pane">
+          <div style="max-width:1020px" id="mesh-pane-content"></div>
+        </div>
       </section>
 
       <!-- Tab 2: Agent Prompt Studio -->
@@ -1531,6 +1607,55 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="history-chart" id="history-chart">
       <div class="history-empty">请选择一台主机查看历史。</div>
+    </div>
+  </div>
+</div>
+
+<!-- Quick Paste SSH Command Modal -->
+<div class="ui-dialog-overlay" id="quick-ssh-overlay" onclick="if(event.target.id==='quick-ssh-overlay') closeQuickSshModal()">
+  <div class="ui-dialog-box" style="width:min(540px, 95vw)" onclick="event.stopPropagation()">
+    <div class="ui-dialog-title">&#9889; 粘贴 SSH 命令快速添加服务器</div>
+    <div style="display:grid;gap:11px">
+      <div class="field">
+        <label>粘贴 SSH 登录指令（如 AutoDL / 矩池云 / 云主机连接命令）</label>
+        <input class="f-input" id="qssh-cmd" placeholder="例如：ssh -p 42819 root@connect.westb.seetacloud.com" oninput="onQuickSshInput(this.value)">
+        <span class="field-hint" id="qssh-parsed-hint">支持自动识别 -p 端口、user@host、-i 私钥路径与 -J 跳板机</span>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>服务器别名 (Alias)</label>
+          <input class="f-input" id="qssh-alias" placeholder="自动生成，可修改">
+        </div>
+        <div class="field">
+          <label>所属网段 / 分组</label>
+          <input class="f-input" list="zones-datalist" id="qssh-zone" value="临时租用" placeholder="临时租用 / 网段A">
+        </div>
+      </div>
+      <div class="field">
+        <label>SSH 登录密码（选填，免密机器留空）</label>
+        <input class="f-input" type="password" id="qssh-password" placeholder="粘贴平台提供的登录密码">
+      </div>
+      <div class="field">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">
+          <label class="toggle-switch">
+            <input type="checkbox" id="qssh-ephemeral" checked>
+            <span class="toggle-knob"></span>
+            <span class="toggle-label">标记为临时租用机</span>
+          </label>
+          <div style="display:flex;gap:5px;flex-wrap:wrap">
+            <button type="button" class="btn-tiny" onclick="setQuickSshDurationHours(12)">+12h</button>
+            <button type="button" class="btn-tiny" onclick="setQuickSshDurationHours(24)">+24h</button>
+            <button type="button" class="btn-tiny" onclick="setQuickSshDurationHours(72)">+3天</button>
+            <button type="button" class="btn-tiny" onclick="setQuickSshDurationHours(168)">+7天</button>
+            <button type="button" class="btn-tiny" onclick="document.getElementById('qssh-expires').value=''">不限</button>
+          </div>
+        </div>
+        <input class="f-input" type="datetime-local" id="qssh-expires" style="margin-top:4px">
+      </div>
+    </div>
+    <div class="ui-dialog-actions">
+      <button type="button" class="btn-secondary" onclick="closeQuickSshModal()">取消</button>
+      <button type="button" class="btn-primary" onclick="submitQuickSshAdd()">添加并立即连接</button>
     </div>
   </div>
 </div>
@@ -1739,9 +1864,14 @@ let webhookConfig = {
     host_offline: true, host_recover: true,
     disk_low: true, disk_low_gb: 20,
     gpu_overheat: false, gpu_overheat_c: 85,
-    ephemeral_expiring: true, ephemeral_warn_hours: 2
+    ephemeral_expiring: true, ephemeral_warn_hours: 2,
+    gpu_hang: true, gpu_hang_minutes: 20
   }
 };
+let meshScope = 'master';
+let meshSyncConfig = true;
+let meshState = null;
+let meshLoading = false;
 let hasUnsavedChanges = false;
 let currentManagerTab = 'servers';
 let tunnelStatuses = {};
@@ -1871,7 +2001,9 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (event.key === 'Escape') {
-    if (document.getElementById('history-overlay').classList.contains('open')) {
+    if (document.getElementById('quick-ssh-overlay')?.classList.contains('open')) {
+      closeQuickSshModal();
+    } else if (document.getElementById('history-overlay').classList.contains('open')) {
       closeHistory();
     } else if (isManagerOpen) {
       closeManager();
@@ -1890,6 +2022,8 @@ function switchManagerTab(tab) {
   if (tab === 'servers') {
     renderServerSidebar();
     renderServerDetail();
+  } else if (tab === 'mesh') {
+    renderMeshPane();
   } else if (tab === 'agent') {
     renderAgentStudio();
     schedulePromptPreview(0);
@@ -2455,6 +2589,363 @@ async function refreshTunnelStatuses() {
     const data = await resp.json();
     tunnelStatuses = data.tunnels || {};
   } catch (e) {}
+}
+
+// ── Quick Paste SSH Command Importer ──
+function parseQuickSshCommand(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  let user = '';
+  let hostname = '';
+  let port = 22;
+  let identity_file = '';
+  let proxy_jump = '';
+
+  // ssh://[user@]host[:port]
+  if (/^ssh:\/\//i.test(text)) {
+    try {
+      const u = new URL(text);
+      hostname = u.hostname || '';
+      user = decodeURIComponent(u.username || '');
+      port = u.port ? parseInt(u.port, 10) : 22;
+    } catch (e) {
+      return null;
+    }
+  } else {
+    const tokens = (text.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []).map(t => t.replace(/^['"]|['"]$/g, ''));
+    let i = 0;
+    if (tokens[0] && tokens[0].toLowerCase() === 'ssh') i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i];
+      if (tok === '-p' && tokens[i + 1]) { port = parseInt(tokens[i + 1], 10) || 22; i += 2; continue; }
+      if (/^-p\d+$/.test(tok)) { port = parseInt(tok.slice(2), 10) || 22; i++; continue; }
+      if (tok === '-l' && tokens[i + 1]) { user = tokens[i + 1]; i += 2; continue; }
+      if (tok === '-i' && tokens[i + 1]) { identity_file = tokens[i + 1]; i += 2; continue; }
+      if (tok === '-J' && tokens[i + 1]) { proxy_jump = tokens[i + 1]; i += 2; continue; }
+      if (tok === '-o' && tokens[i + 1]) { i += 2; continue; }
+      if (tok.startsWith('-')) { i++; continue; }
+      if (!hostname) {
+        let target = tok;
+        if (target.includes('@')) {
+          const atIdx = target.lastIndexOf('@');
+          user = target.slice(0, atIdx);
+          target = target.slice(atIdx + 1);
+        }
+        if (/^[^:]+:\d+$/.test(target)) {
+          const colIdx = target.lastIndexOf(':');
+          port = parseInt(target.slice(colIdx + 1), 10) || port;
+          target = target.slice(0, colIdx);
+        }
+        hostname = target;
+      }
+      i++;
+    }
+  }
+  if (!hostname) return null;
+
+  let baseAlias = hostname.split('.')[0].toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  if (/seetacloud|autodl/i.test(hostname)) baseAlias = 'autodl';
+  else if (/^\d+$/.test(baseAlias)) baseAlias = 'srv-' + hostname.split('.').slice(-1)[0];
+  let suggestedAlias = port !== 22 ? `${baseAlias}-${port}` : baseAlias;
+  let suffix = 2;
+  while (serverConfigs.some(h => h.alias === suggestedAlias)) {
+    suggestedAlias = `${baseAlias}-${port !== 22 ? port + '-' : ''}${suffix++}`;
+  }
+  return {hostname, user: user || 'root', port, identity_file, proxy_jump, suggestedAlias};
+}
+
+function setQuickSshDurationHours(hours) {
+  const d = new Date(Date.now() + hours * 3600000);
+  const pad = n => String(n).padStart(2, '0');
+  const localIso = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const el = document.getElementById('qssh-expires');
+  if (el) el.value = localIso;
+  const chk = document.getElementById('qssh-ephemeral');
+  if (chk) chk.checked = true;
+}
+
+function openQuickSshModal() {
+  document.getElementById('qssh-cmd').value = '';
+  document.getElementById('qssh-alias').value = '';
+  document.getElementById('qssh-password').value = '';
+  document.getElementById('qssh-parsed-hint').textContent = '支持自动识别 -p 端口、user@host、-i 私钥路径与 -J 跳板机';
+  setQuickSshDurationHours(24);
+  document.getElementById('quick-ssh-overlay').classList.add('open');
+  setTimeout(() => document.getElementById('qssh-cmd').focus(), 20);
+}
+
+function closeQuickSshModal() {
+  document.getElementById('quick-ssh-overlay')?.classList.remove('open');
+}
+
+function onQuickSshInput(val) {
+  const parsed = parseQuickSshCommand(val);
+  const hint = document.getElementById('qssh-parsed-hint');
+  const aliasEl = document.getElementById('qssh-alias');
+  if (!parsed) {
+    if (hint) hint.textContent = '等待粘贴有效 SSH 命令或地址…';
+    return;
+  }
+  if (hint) {
+    hint.style.color = 'var(--success-text)';
+    hint.textContent = `已解析：用户 ${parsed.user} · 主机 ${parsed.hostname} · 端口 ${parsed.port}${parsed.proxy_jump ? ' · 跳板 ' + parsed.proxy_jump : ''}`;
+  }
+  if (aliasEl && (!aliasEl.value || aliasEl.dataset.auto === '1')) {
+    aliasEl.value = parsed.suggestedAlias;
+    aliasEl.dataset.auto = '1';
+  }
+}
+
+document.getElementById('qssh-alias')?.addEventListener('input', function() {
+  this.dataset.auto = '0';
+});
+
+async function submitQuickSshAdd() {
+  const raw = document.getElementById('qssh-cmd').value;
+  const parsed = parseQuickSshCommand(raw);
+  if (!parsed) {
+    showToast('无法解析 SSH 命令，请检查格式（如 ssh -p 22 root@1.2.3.4）');
+    return;
+  }
+  const alias = (document.getElementById('qssh-alias').value || parsed.suggestedAlias).trim();
+  const zone = (document.getElementById('qssh-zone').value || '').trim();
+  const password = document.getElementById('qssh-password').value || '';
+  const isEphemeral = document.getElementById('qssh-ephemeral').checked;
+  const expiresAt = isEphemeral ? (document.getElementById('qssh-expires').value || '') : '';
+
+  serverConfigs.push({
+    alias,
+    hostname: parsed.hostname,
+    user: parsed.user,
+    port: parsed.port,
+    identity_file: parsed.identity_file,
+    password,
+    proxy_jump: parsed.proxy_jump,
+    proxy_command: '',
+    enabled: true,
+    disk_path: '~',
+    metrics: normalizeMetricConfig(metricSettings),
+    tunnel_enabled: false,
+    tunnel_port: 7890,
+    zone,
+    lan_ip: '',
+    egress_mode: 'direct',
+    egress_peer: '',
+    egress_port: 7890,
+    egress_proxy_url: '',
+    python_env: '',
+    workdir: '',
+    is_ephemeral: isEphemeral,
+    expires_at: expiresAt,
+    agent_enabled: true,
+    allowed_gpus: null,
+    agent_note: '',
+  });
+  selectedServerIndex = serverConfigs.length - 1;
+  closeQuickSshModal();
+  markDirty(true);
+  renderServerSidebar();
+  renderServerDetail();
+  await saveAllConfigs(false);
+}
+
+// ── Tab 1.5: SSH Passwordless Mesh Connectivity Matrix ──
+function renderMeshPane() {
+  const pane = document.getElementById('mesh-pane-content');
+  if (!pane) return;
+  const masterName = agentConfig.master_host || 'localhost';
+
+  let tableHtml = '';
+  if (meshLoading) {
+    tableHtml = `<div class="form-section" style="text-align:center;padding:42px 16px;color:var(--local-text)">
+      <div class="spinner" style="width:22px;height:22px;border-width:2px"></div>
+      <div>正在并发探测各节点间的 SSH 免密访问与别名配置情况…</div>
+    </div>`;
+  } else if (!meshState) {
+    tableHtml = `<div class="form-section" style="text-align:center;padding:38px 16px;color:var(--text-subtle)">
+      点击上方 <strong>「&#128269; 检测免密互通状态」</strong> 查看各服务器互相之间的免密登录与 SSH 别名配置情况。<br>
+      <span style="font-size:12px">遇到尚未免密的节点对，直接点击对应单元格或顶部批量按钮即可自动读取源机公钥、写入目标机 <code>authorized_keys</code> 并同步 <code>~/.ssh/config</code>。</span>
+    </div>`;
+  } else {
+    const targets = meshState.targets || [];
+    const matrix = meshState.matrix || {};
+    const nodesMeta = new Map((meshState.nodes || []).map(n => [n.alias, n]));
+    const sourceAliases = Object.keys(matrix);
+    if (!sourceAliases.length || !targets.length) {
+      tableHtml = `<div class="form-section" style="text-align:center;padding:30px;color:var(--text-subtle)">当前筛选范围内没有需要配对的远程服务器。</div>`;
+    } else {
+      const statusLabels = {
+        alias_ok: ['&#128994; 别名已通', 'st-alias_ok', false],
+        ip_ok: ['&#128993; 缺别名(点此补齐)', 'st-ip_ok', true],
+        auth_needed: ['&#128992; 未免密(点此打通)', 'st-auth_needed', true],
+        unreachable: ['&#128308; 网络不通', 'st-unreachable', true],
+        source_offline: ['&#9898; 源机不可连', 'st-source_offline', false],
+      };
+      const headCols = targets.map(t => {
+        const tm = nodesMeta.get(t);
+        const z = tm && tm.zone ? `<div style="font-size:10px;font-weight:400;color:var(--text-subtle)">${escapeHtml(tm.zone)}</div>` : '';
+        return `<th>→ ${escapeHtml(t)}${z}</th>`;
+      }).join('');
+      const bodyRows = sourceAliases.map(src => {
+        const sm = nodesMeta.get(src);
+        const masterBadge = (sm && sm.is_master) ? ' <span class="meta-tag" style="color:var(--local-text)">主控</span>' : '';
+        const zoneBadge = (sm && sm.zone) ? ` <span class="meta-tag">${escapeHtml(sm.zone)}</span>` : '';
+        const cells = targets.map(dst => {
+          if (src === dst) return '<td style="color:var(--text-subtle)">—</td>';
+          const cell = (matrix[src] || {})[dst];
+          if (!cell) return '<td style="color:var(--text-subtle)">·</td>';
+          const [lbl, cls, canClick] = statusLabels[cell.status] || [escapeHtml(cell.status), 'st-unreachable', true];
+          const srcJs = src.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+          const dstJs = dst.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+          const clickAttr = canClick ? `onclick="provisionSinglePair('${srcJs}', '${dstJs}')"` : '';
+          const tip = `${src} → ${dst}\n${cell.detail || ''}${canClick ? '\n(点击自动配置公钥免密与 SSH 别名)' : ''}`;
+          return `<td><span class="mesh-pill ${cls}${canClick ? ' clickable' : ''}" data-tip="${escapeHtml(tip)}" ${clickAttr}>${lbl}</span></td>`;
+        }).join('');
+        return `<tr><td class="mesh-row-head">${escapeHtml(src)}${masterBadge}${zoneBadge}</td>${cells}</tr>`;
+      }).join('');
+      tableHtml = `
+        <div class="mesh-table-wrap">
+          <table class="mesh-table">
+            <thead><tr><th style="text-align:left;left:0;z-index:3">发起方 \\ 目标机</th>${headCols}</tr></thead>
+            <tbody>${bodyRows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+  }
+
+  pane.innerHTML = `
+    <div class="form-section">
+      <div class="form-section-title">
+        <span>&#128273; 节点间 SSH 免密互通检测与一键授权</span>
+        <span style="font-size:11.5px;font-weight:400;color:var(--text-subtle)">当前主控节点：<code>${escapeHtml(masterName)}</code></span>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <select class="f-select" style="width:205px" onchange="meshScope=this.value; renderMeshPane();">
+            <option value="master" ${meshScope === 'master' ? 'selected' : ''}>检测范围：主控节点 → 所有服务器</option>
+            <option value="same_zone" ${meshScope === 'same_zone' ? 'selected' : ''}>检测范围：同网段内部两两互访</option>
+            <option value="all" ${meshScope === 'all' ? 'selected' : ''}>检测范围：全集群 N×N 完整矩阵</option>
+          </select>
+          <button type="button" class="btn-primary" ${meshLoading ? 'disabled' : ''} onclick="runMeshProbe()">&#128269; 检测免密互通状态</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn-secondary" ${meshLoading ? 'disabled' : ''} onclick="provisionMasterToAll()" data-tip="将主控节点的公钥一键写入所有已启用服务器，并在主控 ~/.ssh/config 中配好对应别名">&#9889; 一键打通：主控 → 全部机器</button>
+          <button type="button" class="btn-secondary" ${meshLoading ? 'disabled' : ''} onclick="provisionSameZoneAll()" data-tip="让属于同一网段的机器两两之间互相免密（优先使用局域网内网 IP），方便直接 rsync 互传数据">&#9889; 一键打通：同网段两两互访</button>
+        </div>
+      </div>
+      <div style="margin-top:10px">
+        <label class="toggle-switch">
+          <input type="checkbox" ${meshSyncConfig ? 'checked' : ''} onchange="meshSyncConfig=this.checked">
+          <span class="toggle-knob"></span>
+          <span class="toggle-label">打通免密时同步在发起方 <code>~/.ssh/config</code> 中维护受管 <code>Host &lt;别名&gt;</code> 配置块（同网段优先填入局域网内网 IP，不破坏原有手写配置）</span>
+        </label>
+      </div>
+    </div>
+    ${tableHtml}
+  `;
+}
+
+async function runMeshProbe() {
+  if (hasUnsavedChanges) {
+    const saved = await saveAllConfigs(true);
+    if (!saved) return;
+  }
+  meshLoading = true;
+  renderMeshPane();
+  try {
+    const resp = await fetch('/api/ssh-mesh/probe', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({scope: meshScope}),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || '探测失败');
+    meshState = data;
+  } catch (e) {
+    showToast('免密探测失败：' + e.message);
+  } finally {
+    meshLoading = false;
+    renderMeshPane();
+  }
+}
+
+async function provisionMeshPairs(pairs) {
+  if (!pairs || !pairs.length) {
+    showToast('没有可打通的目标节点对');
+    return;
+  }
+  if (hasUnsavedChanges) {
+    const saved = await saveAllConfigs(true);
+    if (!saved) return;
+  }
+  meshLoading = true;
+  renderMeshPane();
+  try {
+    const resp = await fetch('/api/ssh-mesh/provision', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({pairs, sync_ssh_config: meshSyncConfig}),
+    });
+    const data = await resp.json().catch(() => ({}));
+    const results = data.results || [];
+    const okCount = results.filter(r => r.ok).length;
+    const failCount = results.length - okCount;
+    if (meshState && data.matrix_patch) {
+      Object.entries(data.matrix_patch).forEach(([s, row]) => {
+        meshState.matrix[s] = Object.assign(meshState.matrix[s] || {}, row);
+      });
+    } else {
+      await runMeshProbe();
+      return;
+    }
+    if (failCount === 0) {
+      showToast(`免密配置成功！已打通 ${okCount} 组节点连接`);
+    } else {
+      const firstErr = results.find(r => !r.ok);
+      showToast(`已打通 ${okCount} 组，${failCount} 组未通（${firstErr?.error || firstErr?.detail || '网络不通'}）`);
+    }
+  } catch (e) {
+    showToast('免密配置出错：' + e.message);
+  } finally {
+    meshLoading = false;
+    renderMeshPane();
+  }
+}
+
+async function provisionSinglePair(src, dst) {
+  if (!(await uiConfirm(`确定配置「${src} → ${dst}」的免密登录${meshSyncConfig ? '与 SSH 别名' : ''}吗？`))) return;
+  await provisionMeshPairs([{source: src, target: dst}]);
+}
+
+async function provisionMasterToAll() {
+  const master = agentConfig.master_host || 'localhost';
+  const targets = serverConfigs.filter(h => h.enabled !== false && h.alias !== master).map(h => h.alias);
+  if (!targets.length) {
+    showToast('当前没有已启用的远程目标服务器');
+    return;
+  }
+  if (!(await uiConfirm(`确定将主控节点「${master}」的公钥一键授权给全部 ${targets.length} 台服务器吗？`))) return;
+  await provisionMeshPairs(targets.map(t => ({source: master, target: t})));
+}
+
+async function provisionSameZoneAll() {
+  const active = serverConfigs.filter(h => h.enabled !== false && (h.zone || '').trim() && !h.is_ephemeral);
+  const pairs = [];
+  for (const a of active) {
+    for (const b of active) {
+      if (a.alias !== b.alias && a.zone.trim() === b.zone.trim()) {
+        pairs.push({source: a.alias, target: b.alias});
+      }
+    }
+  }
+  if (!pairs.length) {
+    showToast('未找到属于同一固定网段的多台服务器，请先为服务器设置相同的「所属网段」');
+    return;
+  }
+  if (!(await uiConfirm(`确定打通各同网段服务器之间的两两免密访问（共 ${pairs.length} 个方向）吗？`))) return;
+  meshScope = 'same_zone';
+  await provisionMeshPairs(pairs);
 }
 
 // ── Tab 2: Agent Prompt Studio (Presets + Zones + Visual GPU Picker) ──
@@ -3339,6 +3830,15 @@ function renderNotifyPane() {
             </label>
             <input class="f-input" style="width:90px" type="number" step="0.5" min="0.5" value="${escapeHtml(ev.ephemeral_warn_hours ?? 2)}" oninput="webhookConfig.events.ephemeral_warn_hours=parseFloat(this.value||2); markDirty(true);">
           </div>
+
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <label class="toggle-switch">
+              <input type="checkbox" ${ev.gpu_hang !== false ? 'checked' : ''} onchange="webhookConfig.events.gpu_hang=this.checked; markDirty(true);">
+              <span class="toggle-knob"></span>
+              <span class="toggle-label">训练进程疑似卡死预警（显存占用 &ge; 1GB 但连续 0% 利用率达到分钟数）：</span>
+            </label>
+            <input class="f-input" style="width:90px" type="number" min="1" max="720" value="${escapeHtml(ev.gpu_hang_minutes ?? 20)}" oninput="webhookConfig.events.gpu_hang_minutes=parseFloat(this.value||20); markDirty(true);">
+          </div>
         </div>
       </div>
     </div>
@@ -4178,17 +4678,39 @@ function renderSummary(hosts) {
   `;
 }
 
+function formatElapsedCompact(secs) {
+  if (secs == null || isNaN(secs) || secs <= 0) return '';
+  const s = Math.floor(secs);
+  if (s >= 86400) return `${Math.floor(s / 86400)}d${Math.floor((s % 86400) / 3600)}h`;
+  if (s >= 3600) return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
+  if (s >= 60) return `${Math.floor(s / 60)}m`;
+  return `${s}s`;
+}
+
 function renderProcessUsers(processes, hostUser) {
   if (!processes || !processes.length) return '';
-  const userMem = {};
+  const byUser = {};
   for (const p of processes) {
     const u = p.user || 'unknown';
-    userMem[u] = (userMem[u] || 0) + (p.gpu_memory_mb || 0);
+    if (!byUser[u]) byUser[u] = {mem: 0, maxElapsed: 0, items: []};
+    byUser[u].mem += (p.gpu_memory_mb || 0);
+    if (p.elapsed_seconds && p.elapsed_seconds > byUser[u].maxElapsed) {
+      byUser[u].maxElapsed = p.elapsed_seconds;
+    }
+    byUser[u].items.push(p);
   }
-  const tags = Object.entries(userMem).map(([user, mem]) => {
+  const tags = Object.entries(byUser).map(([user, info]) => {
     const isCurrent = user === hostUser;
     const cls = isCurrent ? 'user-tag current-user' : 'user-tag';
-    return `<span class="${cls}">${escapeHtml(user)}<span class="user-mem">${formatMB(mem)}</span></span>`;
+    const dur = formatElapsedCompact(info.maxElapsed);
+    const tipLines = info.items.map(p => {
+      const pdur = p.elapsed_seconds ? ` · 已运行 ${formatElapsedCompact(p.elapsed_seconds)}` : '';
+      const pmem = p.gpu_memory_mb ? ` · ${formatMB(p.gpu_memory_mb)}` : '';
+      const pcmd = (p.command || '').trim();
+      return `PID ${p.pid}${pmem}${pdur}${pcmd ? '\n' + pcmd : ''}`;
+    });
+    const fullTip = `${user}（共 ${formatMB(info.mem)}）\n` + tipLines.join('\n──────────\n');
+    return `<span class="${cls}" style="cursor:help" data-tip="${escapeHtml(fullTip)}">${escapeHtml(user)}<span class="user-mem">${formatMB(info.mem)}${dur ? ' · ' + dur : ''}</span></span>`;
   }).join('');
   return `<div class="gpu-users">${tags}</div>`;
 }
@@ -4205,12 +4727,16 @@ function renderGPU(gpu, hostUser, isAllowedForAgent) {
     ? `? / ${formatMB(gpu.memory_total_mb)}`
     : `${formatMB(gpu.memory_used_mb)} / ${formatMB(gpu.memory_total_mb)}`;
   const lockTag = isAllowedForAgent === false ? '<span class="gpu-lock-tag" data-tip="此卡在当前任务预设中被设为禁止 Agent 调度">&#128274; 禁调度</span>' : '';
+  const stalledMins = Math.max(1, Math.floor((gpu.stalled_seconds || 0) / 60));
+  const hangTag = gpu.suspected_hang
+    ? `<span class="gpu-hang-tag" data-tip="进程占用了显存，但该卡利用率已连续 ${stalledMins} 分钟为 0%，可能发生了训练死锁 (NCCL hang) 或数据加载卡住">&#9888; 疑似卡死 (0% · ${stalledMins}m)</span>`
+    : '';
 
   if (currentMode === 'compact') {
     return `
       <div class="gpu-item${isAllowedForAgent === false ? ' gpu-locked' : ''}">
         <div class="gpu-title">
-          <span class="gpu-name">${chipLabel} ${gpu.index}: ${escapeHtml(gpu.name)}${lockTag}</span>
+          <span class="gpu-name">${chipLabel} ${gpu.index}: ${escapeHtml(gpu.name)}${lockTag}${hangTag}</span>
         </div>
         <div class="bar-container">
           <div class="bar-label">
@@ -4227,7 +4753,7 @@ function renderGPU(gpu, hostUser, isAllowedForAgent) {
   return `
     <div class="gpu-item${isAllowedForAgent === false ? ' gpu-locked' : ''}">
       <div class="gpu-title">
-        <span class="gpu-name">${chipLabel} ${gpu.index}: ${escapeHtml(gpu.name)}${lockTag}</span>
+        <span class="gpu-name">${chipLabel} ${gpu.index}: ${escapeHtml(gpu.name)}${lockTag}${hangTag}</span>
         ${isTpu || !tempKnown ? '' : `<span class="gpu-temp ${tempClass(gpu.temperature_c)}">${gpu.temperature_c}&deg;C</span>`}
       </div>
       <div class="bar-container">
