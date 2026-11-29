@@ -81,6 +81,9 @@ gnvitop --ssh-config /path/to/config # custom SSH config
 gnvitop --tui                        # terminal UI mode (no browser)
 gnvitop --tui --tui-refresh 10       # TUI with 10s refresh interval
 gnvitop --agent                      # output JSON for scripting/agents
+gnvitop --prompt                     # output Agent cluster scheduling Markdown prompt
+gnvitop --prompt --preset sft        # output prompt for a specific task preset
+gnvitop --notify "Title" "Message"   # send push notification via configured ntfy/Webhook
 gnvitop --history --csv out.csv      # record GPU history to CSV
 gnvitop -v                           # show version
 ```
@@ -136,6 +139,8 @@ Host tpu-v4-8
 - **Per-GPU users** — shows which users occupy each GPU and their memory usage
 - **User highlight** — your own processes are highlighted in blue for quick identification
 - **Agent mode** — `gnvitop --agent` outputs structured JSON for use in scripts and AI agents
+- **Agent Prompt Studio** — visually configure network zones (LAN / Tailscale / ephemeral cloud), peer proxy routing, per-GPU allowlists, and multi-task presets in the web Management Center, then export or auto-sync a `CLUSTER_PROMPT.md` (`gnvitop --prompt`) for AI coding/training agents
+- **Server-side ntfy & Webhook notifications** — 24/7 background alerts for freed GPUs, host offline/recovery, low disk space, overheating, and expiring rented servers, plus `gnvitop --notify` for manual or agent-triggered push alerts
 - **History recording** — `gnvitop --history` records GPU stats to CSV for trend analysis
 - **Dashboard history** — keeps seven days of GPU utilization, free GPU memory, CPU, memory, disk, and each GPU's temperature. Temperature curves and tooltips are labeled by GPU index (GPU 0, GPU 1, etc.), with a Celsius axis. Indexed SQLite queries load only the selected host and time range. On the first launch after upgrading, existing `~/.gnvitop/history.jsonl` samples are imported into `~/.gnvitop/history.sqlite3`; the original file is preserved. This one-time import may take a little while for large histories. New samples are saved to SQLite. Per-GPU temperature history starts with the first new sample; missing or older aggregate readings cannot be reconstructed into per-GPU temperatures.
 - **TUI mode** — `gnvitop --tui` for a terminal UI without a browser

@@ -1,0 +1,373 @@
+"""Server-side Webhook & ntfy push notification engine for gnvitop."""
+
+import base64
+from datetime import datetime
+import json
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from .prompt_builder import parse_iso_datetime
+
+
+def _resolve_ntfy_endpoint(ntfy_server, ntfy_topic):
+    """Normalize (server_url, topic) even if user pasted topic into server URL."""
+    raw_server = str(ntfy_server or "https://ntfy.sh").strip().rstrip("/")
+    raw_topic = str(ntfy_topic or "").strip().strip("/")
+    if not raw_server.startswith(("http://", "https://")):
+        raw_server = "https://" + raw_server
+
+    parsed = urllib.parse.urlsplit(raw_server)
+    path_parts = [p for p in parsed.path.split("/") if p]
+
+    if not raw_topic and path_parts:
+        raw_topic = path_parts[-1]
+        base_path = "/" + "/".join(path_parts[:-1]) if len(path_parts) > 1 else ""
+        base_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, base_path, "", ""))
+        return base_url.rstrip("/") + "/", raw_topic
+
+    if raw_topic and path_parts and path_parts[-1] == raw_topic:
+        base_path = "/" + "/".join(path_parts[:-1]) if len(path_parts) > 1 else ""
+        base_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, base_path, "", ""))
+        return base_url.rstrip("/") + "/", raw_topic
+
+    return raw_server + "/", raw_topic
+
+
+def send_notification(
+    webhook_config,
+    title,
+    message,
+    event_type="manual",
+    host="",
+    priority=None,
+    tags=None,
+    timeout=12,
+):
+    """Send a push notification via ntfy (JSON publish) or generic Webhook.
+
+    Returns (ok: bool, detail: str).
+    """
+    cfg = webhook_config or {}
+    provider = str(cfg.get("provider") or "ntfy").strip()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    if provider == "ntfy":
+        endpoint_url, topic = _resolve_ntfy_endpoint(cfg.get("ntfy_server"), cfg.get("ntfy_topic"))
+        if not topic:
+            return False, "未填写 ntfy Topic 名称"
+
+        prio = int(priority if priority is not None else (cfg.get("ntfy_priority") or 3))
+        prio = min(max(prio, 1), 5)
+        raw_tags = tags if tags is not None else cfg.get("ntfy_tags", "")
+        if isinstance(raw_tags, str):
+            tag_list = [t.strip() for t in raw_tags.split(",") if t.strip()]
+        elif isinstance(raw_tags, (list, tuple)):
+            tag_list = [str(t).strip() for t in raw_tags if str(t).strip()]
+        else:
+            tag_list = []
+
+        # Publishing UTF-8 JSON to ntfy root avoids HTTP header latin-1 encoding errors with Chinese titles.
+        body_obj = {
+            "topic": topic,
+            "title": str(title or "gnvitop 通知"),
+            "message": str(message or ""),
+            "priority": prio,
+        }
+        if tag_list:
+            body_obj["tags"] = tag_list
+
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "gnvitop-notifier/1.0",
+        }
+        auth_type = str(cfg.get("ntfy_auth_type") or "none").strip()
+        if auth_type == "token" and cfg.get("ntfy_token"):
+            headers["Authorization"] = f"Bearer {cfg['ntfy_token'].strip()}"
+        elif auth_type == "basic" and cfg.get("ntfy_username"):
+            raw_cred = f"{cfg['ntfy_username']}:{cfg.get('ntfy_password') or ''}".encode("utf-8")
+            headers["Authorization"] = "Basic " + base64.b64encode(raw_cred).decode("ascii")
+
+        data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(endpoint_url, data=data, headers=headers, method="POST")
+    else:
+        url = str(cfg.get("webhook_url") or "").strip()
+        if not url:
+            return False, "未填写 Webhook URL"
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "gnvitop-notifier/1.0",
+        }
+        custom_headers = cfg.get("webhook_headers")
+        if isinstance(custom_headers, dict):
+            for k, v in custom_headers.items():
+                if k:
+                    headers[str(k)] = str(v)
+
+        tpl = str(cfg.get("webhook_template") or "").strip()
+        if tpl:
+            replacements = {
+                "{{title}}": json.dumps(str(title or ""), ensure_ascii=False)[1:-1],
+                "{{message}}": json.dumps(str(message or ""), ensure_ascii=False)[1:-1],
+                "{{event}}": json.dumps(str(event_type or ""), ensure_ascii=False)[1:-1],
+                "{{host}}": json.dumps(str(host or ""), ensure_ascii=False)[1:-1],
+                "{{time}}": json.dumps(now_str, ensure_ascii=False)[1:-1],
+            }
+            rendered = tpl
+            for k, v in replacements.items():
+                rendered = rendered.replace(k, v)
+            data = rendered.encode("utf-8")
+        else:
+            full_text = f"【{title}】\n{message}" if title else str(message)
+            payload = {
+                "title": str(title or "gnvitop 通知"),
+                "message": str(message or ""),
+                "text": full_text,
+                "content": full_text,
+                "event": event_type,
+                "host": host,
+                "timestamp": int(time.time()),
+                "time": now_str,
+            }
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", None) or resp.getcode()
+            if 200 <= int(code) < 300:
+                return True, f"发送成功 (HTTP {code})"
+            return False, f"远端返回 HTTP {code}"
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")[:200]
+        except Exception:
+            pass
+        return False, f"HTTP {e.code}: {err_body or e.reason}"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+def _is_gpu_physically_free(gpu):
+    util = gpu.get("gpu_utilization_pct")
+    total_mb = gpu.get("memory_total_mb") or 0
+    used_mb = gpu.get("memory_used_mb") or 0
+    if util is not None and util < 0:
+        # TPU: available when no active user Python processes
+        return len(gpu.get("processes") or []) == 0
+    util_ok = util is None or util < 10
+    mem_ok = total_mb <= 0 or used_mb < total_mb * 0.1
+    return util_ok and mem_ok
+
+
+class NotificationMonitor:
+    """Stateful background evaluator with streak confirmation & cooldown."""
+
+    def __init__(self, sender=send_notification):
+        self._lock = threading.Lock()
+        self._sender = sender
+        self._cooldown_until = {}      # key -> epoch_ts
+        self._offline_streaks = {}     # alias -> consecutive error count
+        self._notified_offline = set() # aliases currently in alerted-offline state
+        self._gpu_idle_streaks = {}    # (alias, idx) -> consecutive idle count
+        self._gpu_was_busy = {}        # (alias, idx) -> bool (True once observed busy)
+        self._disk_low_streaks = {}    # alias -> consecutive low-disk count
+        self._overheat_streaks = {}    # (alias, idx) -> consecutive overheat count
+        self._expiring_sent = set()    # (alias, expires_at, bucket)
+
+    def reset(self):
+        with self._lock:
+            self._cooldown_until.clear()
+            self._offline_streaks.clear()
+            self._notified_offline.clear()
+            self._gpu_idle_streaks.clear()
+            self._gpu_was_busy.clear()
+            self._disk_low_streaks.clear()
+            self._overheat_streaks.clear()
+            self._expiring_sent.clear()
+
+    def _can_fire(self, key, now_ts, cooldown_secs):
+        until = self._cooldown_until.get(key, 0)
+        if now_ts < until:
+            return False
+        self._cooldown_until[key] = now_ts + cooldown_secs
+        return True
+
+    def evaluate(self, host_results, config_payload, now_ts=None):
+        """Inspect fresh host telemetry and fire configured notifications."""
+        wh = (config_payload or {}).get("webhook_config") or {}
+        if not wh.get("enabled"):
+            return []
+
+        now = time.time() if now_ts is None else now_ts
+        ev = wh.get("events") or {}
+        confirm_n = max(1, int(wh.get("confirm_samples") or 2))
+        cooldown_secs = max(0.0, float(wh.get("cooldown_minutes") if wh.get("cooldown_minutes") is not None else 30.0)) * 60.0
+
+        cfg_hosts_by_alias = {
+            h["alias"]: h for h in ((config_payload or {}).get("hosts") or []) if h.get("alias")
+        }
+        local_agent = (((config_payload or {}).get("agent_config") or {}).get("local_agent") or {})
+        watched_set = set(ev.get("watched_hosts") or [])
+
+        to_send = []  # list of (title, message, event_type, alias, priority, tags)
+
+        with self._lock:
+            for h in (host_results or []):
+                alias = h.get("alias")
+                status = h.get("status")
+                if not alias or status == "connecting":
+                    continue
+
+                cfg_h = local_agent if h.get("is_local") else (cfg_hosts_by_alias.get(alias) or {})
+
+                # 1. Host offline / recovery
+                if status == "error":
+                    streak = self._offline_streaks.get(alias, 0) + 1
+                    self._offline_streaks[alias] = streak
+                    if ev.get("host_offline", True) and streak >= confirm_n and alias not in self._notified_offline:
+                        if self._can_fire(f"offline:{alias}", now, cooldown_secs):
+                            self._notified_offline.add(alias)
+                            err = h.get("error") or "连接失败"
+                            to_send.append((
+                                f"服务器离线告警 — {alias}",
+                                f"主机 {alias} ({h.get('hostname') or alias}) 连续 {streak} 次探测失败：{err}",
+                                "host_offline",
+                                alias,
+                                4,
+                                "warning,rotating_light",
+                            ))
+                    continue
+                else:
+                    was_alerted_offline = alias in self._notified_offline
+                    self._offline_streaks[alias] = 0
+                    self._notified_offline.discard(alias)
+                    if was_alerted_offline and ev.get("host_recover", True):
+                        to_send.append((
+                            f"服务器恢复在线 — {alias}",
+                            f"主机 {alias} 已恢复正常连接。",
+                            "host_recover",
+                            alias,
+                            3,
+                            "white_check_mark",
+                        ))
+
+                # 2. GPU idle transition & overheat check
+                allowed_gpus = cfg_h.get("allowed_gpus")
+                watch_ok = (not ev.get("gpu_idle_watched_only")) or (alias in watched_set)
+                newly_idle_gpus = []
+
+                for gpu in (h.get("gpus") or []):
+                    idx = gpu.get("index")
+                    if idx is None:
+                        continue
+                    gkey = (alias, idx)
+                    is_free = _is_gpu_physically_free(gpu)
+                    if not is_free:
+                        self._gpu_was_busy[gkey] = True
+                        self._gpu_idle_streaks[gkey] = 0
+                    else:
+                        if self._gpu_was_busy.get(gkey) is None:
+                            # Initial startup observation when already idle: baseline only, don't spam.
+                            self._gpu_was_busy[gkey] = False
+                            self._gpu_idle_streaks[gkey] = confirm_n
+                        elif self._gpu_was_busy.get(gkey) is True:
+                            idle_streak = self._gpu_idle_streaks.get(gkey, 0) + 1
+                            self._gpu_idle_streaks[gkey] = idle_streak
+                            if idle_streak >= confirm_n:
+                                self._gpu_was_busy[gkey] = False
+                                allowed_ok = (
+                                    (not ev.get("gpu_idle_allowed_only", True))
+                                    or (allowed_gpus is None)
+                                    or (idx in allowed_gpus)
+                                )
+                                if ev.get("gpu_idle", True) and watch_ok and allowed_ok:
+                                    if self._can_fire(f"gpu_idle:{alias}:{idx}", now, min(cooldown_secs, 300.0)):
+                                        free_gb = max(0.0, (gpu.get("memory_free_mb") or 0) / 1024.0)
+                                        newly_idle_gpus.append(f"GPU {idx} ({gpu.get('name')}, 空闲 {free_gb:.1f}GB)")
+
+                    # Overheat check
+                    temp_c = gpu.get("temperature_c")
+                    if ev.get("gpu_overheat") and isinstance(temp_c, (int, float)) and temp_c >= float(ev.get("gpu_overheat_c") or 85.0):
+                        t_streak = self._overheat_streaks.get(gkey, 0) + 1
+                        self._overheat_streaks[gkey] = t_streak
+                        if t_streak >= confirm_n and self._can_fire(f"overheat:{alias}:{idx}", now, cooldown_secs):
+                            to_send.append((
+                                f"GPU 高温预警 — {alias}",
+                                f"{alias} 的 GPU {idx} ({gpu.get('name')}) 当前温度达 {temp_c}°C！",
+                                "gpu_overheat",
+                                alias,
+                                4,
+                                "fire,warning",
+                            ))
+                    else:
+                        self._overheat_streaks[gkey] = 0
+
+                if newly_idle_gpus:
+                    to_send.append((
+                        f"GPU 空闲释放 — {alias}",
+                        f"主机 {alias} 释放了 {len(newly_idle_gpus)} 张可用显卡：\n" + "\n".join(f"• {item}" for item in newly_idle_gpus),
+                        "gpu_idle",
+                        alias,
+                        3,
+                        "tada,computer",
+                    ))
+
+                # 3. Disk low warning
+                disk = (h.get("system") or {}).get("disk")
+                if ev.get("disk_low", True) and isinstance(disk, dict) and disk.get("total_bytes"):
+                    free_gb = (disk.get("free_bytes") or 0) / (1024 ** 3)
+                    threshold_gb = float(ev.get("disk_low_gb") or 20.0)
+                    if free_gb < threshold_gb:
+                        d_streak = self._disk_low_streaks.get(alias, 0) + 1
+                        self._disk_low_streaks[alias] = d_streak
+                        if d_streak >= confirm_n and self._can_fire(f"disk_low:{alias}", now, cooldown_secs):
+                            mount = disk.get("path") or disk.get("mount") or "~"
+                            to_send.append((
+                                f"磁盘空间不足 — {alias}",
+                                f"主机 {alias} 路径 {mount} 剩余空间仅 {free_gb:.1f} GB（低于阈值 {threshold_gb:.0f} GB），请及时清理避免保存权重失败。",
+                                "disk_low",
+                                alias,
+                                4,
+                                "floppy_disk,warning",
+                            ))
+                    else:
+                        self._disk_low_streaks[alias] = 0
+
+                # 4. Ephemeral host expiry warning
+                expires_at = cfg_h.get("expires_at") or h.get("expires_at")
+                if ev.get("ephemeral_expiring", True) and (cfg_h.get("is_ephemeral") or expires_at):
+                    exp_ts = parse_iso_datetime(expires_at)
+                    if exp_ts is not None:
+                        rem_h = (exp_ts - now) / 3600.0
+                        warn_h = float(ev.get("ephemeral_warn_hours") or 2.0)
+                        bucket = None
+                        if 0 < rem_h <= min(0.5, warn_h):
+                            bucket = "30m"
+                        elif 0 < rem_h <= warn_h:
+                            bucket = "warn"
+                        if bucket and (alias, expires_at, bucket) not in self._expiring_sent:
+                            self._expiring_sent.add((alias, expires_at, bucket))
+                            dt_str = datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d %H:%M")
+                            to_send.append((
+                                f"临时服务器即将到期 — {alias}",
+                                f"临时租用主机 {alias} 将于 {dt_str} 到期（剩余约 {rem_h * 60:.0f} 分钟），请尽快上传训练权重并回收日志！",
+                                "ephemeral_expiring",
+                                alias,
+                                4 if bucket == "30m" else 3,
+                                "hourglass_flowing_sand,warning",
+                            ))
+
+        sent_events = []
+        for title, message, event_type, alias, prio, tags in to_send:
+            ok, detail = self._sender(
+                wh, title=title, message=message, event_type=event_type, host=alias, priority=prio, tags=tags
+            )
+            sent_events.append({"event": event_type, "host": alias, "ok": ok, "detail": detail})
+        return sent_events
+
+
+notification_monitor = NotificationMonitor()

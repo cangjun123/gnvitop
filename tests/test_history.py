@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -34,7 +35,7 @@ class HistoryTests(unittest.TestCase):
         restarted = HistoryStore(self.legacy, 7 * 86400, 3600)
         with patch("gnvitop.history.open", side_effect=AssertionError("must not rescan JSONL")):
             self.assertEqual(restarted.load("host-a", self.now - 3600, 1200), points)
-        with sqlite3.connect(self.store.path) as conn:
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 3)
 
     def test_failed_import_rolls_back_and_can_retry_without_duplicates(self):
@@ -64,7 +65,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(points, sorted(points, key=lambda p: p["timestamp"]))
         self.assertEqual({p["alias"] for p in points}, {"host-a"})
         self.assertEqual(len(self.store.load("host-a", self.now - 10, 1200)), 11)
-        with sqlite3.connect(self.store.path) as conn:
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
             plan = conn.execute(
                 "EXPLAIN QUERY PLAN SELECT id FROM samples WHERE alias = ? AND timestamp >= ? ORDER BY timestamp, id",
                 ("host-a", self.now - 3600),
@@ -73,7 +74,7 @@ class HistoryTests(unittest.TestCase):
 
     def test_readers_do_not_wait_for_a_writer_transaction(self):
         self.store.record([self.sample(gpu_temperatures_c={"0": 50})], self.now)
-        with sqlite3.connect(self.store.path) as writer:
+        with closing(sqlite3.connect(self.store.path)) as writer, writer:
             writer.execute("BEGIN IMMEDIATE")
             writer.execute("DELETE FROM samples")
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -139,6 +140,19 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([point["gpu_temperatures_c"] for point in points], [
             {"0": 50, "2": 72}, {"0": 51, "2": 73}, {"2": 74}, {},
         ])
+
+    def test_unsupported_nvidia_smi_readings_are_unknown_not_fatal(self):
+        gpus = server._build_gpus(
+            "0, NVIDIA A40, 46068, 44633, 867, 0, 39\n"
+            "3, NVIDIA A40, 46068, 42749, 2751, [N/A], [N/A]"
+        )
+        self.assertEqual([g["index"] for g in gpus], [0, 3])
+        self.assertEqual((gpus[0]["gpu_utilization_pct"], gpus[0]["temperature_c"]), (0, 39))
+        self.assertEqual((gpus[1]["gpu_utilization_pct"], gpus[1]["temperature_c"]), (None, None))
+        self.assertEqual(gpus[1]["memory_used_mb"], 42749)
+        sample = server._history_sample({"gpus": gpus}, self.now)
+        self.assertEqual(sample["gpu_util_avg"], 0)
+        self.assertEqual(sample["gpu_temperatures_c"], {"0": 39, "3": None})
 
 
 if __name__ == "__main__":

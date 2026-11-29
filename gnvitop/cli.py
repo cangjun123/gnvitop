@@ -133,6 +133,34 @@ def main():
         help="Output GPU availability as JSON for agent use, then exit",
     )
     parser.add_argument(
+        "--prompt",
+        action="store_true",
+        help="Generate and print the Agent cluster Markdown prompt, then exit",
+    )
+    parser.add_argument(
+        "--preset",
+        default=None,
+        metavar="NAME",
+        help="Task preset ID or name to use with --prompt",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write generated prompt Markdown to PATH when used with --prompt",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Probe live SSH GPU specs before generating --prompt",
+    )
+    parser.add_argument(
+        "--notify",
+        nargs="+",
+        metavar="TEXT",
+        help='Send push notification via configured ntfy/Webhook: gnvitop --notify "标题" "正文"',
+    )
+    parser.add_argument(
         "-v", "--version",
         action="store_true",
         help="Show version and exit",
@@ -144,6 +172,57 @@ def main():
 
     if args.version:
         print(f"gnvitop {__version__}")
+        return
+
+    # Send push notification via configured ntfy/webhook and exit
+    if args.notify:
+        import sys
+        from .server import load_config_payload
+        from .notifier import send_notification
+        cfg = load_config_payload()
+        wh = cfg.get("webhook_config") or {}
+        if len(args.notify) == 1:
+            title, message = "gnvitop 通知", args.notify[0]
+        else:
+            title, message = args.notify[0], " ".join(args.notify[1:])
+        ok, detail = send_notification(wh, title=title, message=message, event_type="cli", host=socket.gethostname())
+        if ok:
+            print(f"通知已发送: {detail}")
+            return
+        print(f"通知发送失败: {detail}", file=sys.stderr)
+        sys.exit(1)
+
+    # Generate Agent cluster prompt Markdown and exit
+    if args.prompt:
+        if args.ssh_config:
+            from . import server
+            server.SSH_CONFIG_PATH = args.ssh_config
+        from .server import load_config_payload, fetch_all_gpu_info
+        from .prompt_builder import build_agent_prompt, write_agent_prompt_file
+        cfg = load_config_payload()
+        live_hosts = None
+        if args.live:
+            live_hosts = fetch_all_gpu_info()
+        else:
+            # Fast-path: try reading warm cache from a locally running gnvitop web server
+            try:
+                import json as _json
+                import urllib.request as _ureq
+                with _ureq.urlopen(f"http://127.0.0.1:{args.port}/api/gpus", timeout=0.8) as resp:
+                    live_hosts = (_json.loads(resp.read().decode("utf-8")) or {}).get("hosts")
+            except Exception:
+                live_hosts = None
+        if args.output:
+            written = write_agent_prompt_file(cfg, live_hosts=live_hosts, preset_id=args.preset, target_path=args.output)
+            print(f"已导出提示词至: {written}")
+        else:
+            import sys
+            md = build_agent_prompt(cfg, live_hosts=live_hosts, preset_id=args.preset)
+            try:
+                sys.stdout.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
+            print(md, end="")
         return
 
     # Agent mode — fetch once, print JSON, exit
@@ -175,8 +254,10 @@ def main():
                     "gpu_utilization_pct": gpu["gpu_utilization_pct"],
                     "available": (
                         len(gpu.get("processes", [])) == 0
-                        if gpu["gpu_utilization_pct"] < 0
-                        else gpu["gpu_utilization_pct"] < 10 and gpu["memory_used_mb"] < gpu["memory_total_mb"] * 0.1
+                        if gpu["gpu_utilization_pct"] is not None and gpu["gpu_utilization_pct"] < 0
+                        # Unknown utilization ([N/A]): judge by memory alone.
+                        else (gpu["gpu_utilization_pct"] is None or gpu["gpu_utilization_pct"] < 10)
+                        and gpu["memory_used_mb"] < gpu["memory_total_mb"] * 0.1
                     ),
                 })
             output.append({

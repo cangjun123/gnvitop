@@ -15,9 +15,14 @@ import socket
 import subprocess
 import time
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import Flask, jsonify, request, Response
+
+# paramiko still references ciphers that newer cryptography releases moved to
+# "decrepit"; the resulting import-time warnings are noise for gnvitop users.
+warnings.filterwarnings("ignore", message=r".*has been moved to cryptography\.hazmat\.decrepit")
 import paramiko
 
 from . import __version__
@@ -31,9 +36,15 @@ SERVER_CONFIG_PATH = os.path.expanduser("~/.gnvitop/servers.json")
 SECRET_KEY_PATH = os.path.expanduser("~/.gnvitop/.secret")
 PASSWORD_ENC_PREFIX = "gnv1:"
 HISTORY_PATH = os.path.expanduser("~/.gnvitop/history.jsonl")
+DEFAULT_PROMPT_EXPORT_PATH = os.path.expanduser("~/.gnvitop/CLUSTER_PROMPT.md")
 SSH_TIMEOUT = 45
 DEFAULT_DISK_PATH = "~"
 DEFAULT_TUNNEL_PORT = 7890
+DEFAULT_TRANSFER_NOTE = (
+    "同网段机器之间优先使用局域网内网 IP 通过 rsync 高速传输；"
+    "跨 Tailscale 网段或临时租用服务器严禁直接跨网段传大权重/大数据集，"
+    "统一通过 ModelScope 仓库中转，SSH/Tailscale 仅传输代码、日志与轻量评估结果。"
+)
 HISTORY_RETENTION_SECONDS = 7 * 24 * 60 * 60
 HISTORY_PRUNE_INTERVAL = 60 * 60
 HISTORY_MAX_POINTS = 1200
@@ -147,12 +158,20 @@ SYSTEM_USERS = frozenset({
 cache = {"data": [], "last_update": 0}
 cache_lock = threading.Lock()
 CACHE_TTL = 30
+_config_version = 0
 history_lock = threading.Lock()
 _history_store = None
 
 # Background refresh state
 _bg_refresh_running = False
 _bg_refresh_lock = threading.Lock()
+_on_refresh_callbacks = []
+
+
+def register_refresh_callback(fn):
+    """Register a callback(results, config_payload) invoked after full refresh passes."""
+    if fn not in _on_refresh_callbacks:
+        _on_refresh_callbacks.append(fn)
 
 
 def parse_ssh_config(path):
@@ -212,25 +231,58 @@ def _normalize_disk_path(disk_path):
     return value or DEFAULT_DISK_PATH
 
 
+def _clamp_port(value, default=22):
+    try:
+        port = int(value or default)
+    except (TypeError, ValueError):
+        port = default
+    return min(max(port, 1), 65535)
+
+
+def _normalize_allowed_gpus(value):
+    """Normalize allowed GPU indices: None means all GPUs allowed; [] means none."""
+    if value is None or value == "all":
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() == "all":
+            return None
+        items = re.split(r"[,\s]+", stripped)
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        return None
+    indices = set()
+    for item in items:
+        s = str(item).strip()
+        if s.isdigit():
+            idx = int(s)
+            if 0 <= idx <= 128:
+                indices.add(idx)
+    return sorted(indices)
+
+
+_VALID_EGRESS_MODES = frozenset({"direct", "zone_proxy", "peer_proxy", "tunnel", "custom_proxy"})
+
+
 def _normalize_host_config(host, default_disk_path=DEFAULT_DISK_PATH, default_metrics=None):
     """Return a sanitized host config dict with stable keys."""
     alias = str(host.get("alias") or "").strip()
     hostname = str(host.get("hostname") or alias).strip()
     if not alias:
         alias = hostname
-    try:
-        port = int(host.get("port") or 22)
-    except (TypeError, ValueError):
-        port = 22
-    try:
-        tunnel_port = int(host.get("tunnel_port") or DEFAULT_TUNNEL_PORT)
-    except (TypeError, ValueError):
-        tunnel_port = DEFAULT_TUNNEL_PORT
-    tunnel_port = min(max(tunnel_port, 1), 65535)
+    port = _clamp_port(host.get("port"), 22)
+    tunnel_port = _clamp_port(host.get("tunnel_port"), DEFAULT_TUNNEL_PORT)
     identity_file = host.get("identity_file") or None
     if identity_file:
         identity_file = os.path.expanduser(str(identity_file))
     host_metrics = host.get("metrics")
+    tunnel_enabled = bool(host.get("tunnel_enabled", False))
+    raw_egress = str(host.get("egress_mode") or "").strip()
+    if raw_egress in _VALID_EGRESS_MODES:
+        egress_mode = raw_egress
+    else:
+        egress_mode = "tunnel" if tunnel_enabled else "direct"
     return {
         "alias": alias,
         "hostname": hostname,
@@ -243,8 +295,22 @@ def _normalize_host_config(host, default_disk_path=DEFAULT_DISK_PATH, default_me
         "enabled": bool(host.get("enabled", True)),
         "disk_path": _normalize_disk_path(host.get("disk_path", default_disk_path)),
         "metrics": _normalize_metrics(host_metrics if host_metrics is not None else default_metrics),
-        "tunnel_enabled": bool(host.get("tunnel_enabled", False)),
+        "tunnel_enabled": tunnel_enabled,
         "tunnel_port": tunnel_port,
+        # Agent & topology metadata
+        "zone": str(host.get("zone") or "").strip(),
+        "lan_ip": str(host.get("lan_ip") or "").strip(),
+        "egress_mode": egress_mode,
+        "egress_peer": str(host.get("egress_peer") or "").strip(),
+        "egress_port": _clamp_port(host.get("egress_port"), DEFAULT_TUNNEL_PORT),
+        "egress_proxy_url": str(host.get("egress_proxy_url") or "").strip(),
+        "python_env": str(host.get("python_env") or "").strip(),
+        "workdir": str(host.get("workdir") or "").strip(),
+        "is_ephemeral": bool(host.get("is_ephemeral", False)),
+        "expires_at": str(host.get("expires_at") or "").strip(),
+        "agent_enabled": bool(host.get("agent_enabled", True)),
+        "allowed_gpus": _normalize_allowed_gpus(host.get("allowed_gpus")),
+        "agent_note": str(host.get("agent_note") or "").strip(),
     }
 
 
@@ -252,6 +318,8 @@ def _dedupe_hosts(hosts, default_disk_path=DEFAULT_DISK_PATH, default_metrics=No
     deduped = []
     seen = set()
     for host in hosts:
+        if not isinstance(host, dict):
+            continue
         normalized = _normalize_host_config(host, default_disk_path, default_metrics)
         alias = normalized["alias"]
         if not alias or alias in seen:
@@ -264,6 +332,194 @@ def _dedupe_hosts(hosts, default_disk_path=DEFAULT_DISK_PATH, default_metrics=No
 def _normalize_metrics(metrics):
     source = metrics if isinstance(metrics, dict) else {}
     return {key: bool(source.get(key, default)) for key, default in DEFAULT_METRICS.items()}
+
+
+def _normalize_zones(zones):
+    if not isinstance(zones, list):
+        return []
+    result = []
+    seen = set()
+    for z in zones:
+        if not isinstance(z, dict):
+            continue
+        name = str(z.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        conn = str(z.get("connectivity") or "lan").strip()
+        if conn not in ("lan", "tailscale", "public"):
+            conn = "lan"
+        result.append({
+            "name": name,
+            "connectivity": conn,
+            "proxy_host": str(z.get("proxy_host") or "").strip(),
+            "proxy_port": _clamp_port(z.get("proxy_port"), DEFAULT_TUNNEL_PORT),
+            "proxy_url": str(z.get("proxy_url") or "").strip(),
+            "note": str(z.get("note") or "").strip(),
+        })
+    return result
+
+
+def _normalize_local_agent(cfg):
+    src = cfg if isinstance(cfg, dict) else {}
+    raw_egress = str(src.get("egress_mode") or "direct").strip()
+    return {
+        "zone": str(src.get("zone") or "").strip(),
+        "lan_ip": str(src.get("lan_ip") or "").strip(),
+        "egress_mode": raw_egress if raw_egress in _VALID_EGRESS_MODES else "direct",
+        "egress_peer": str(src.get("egress_peer") or "").strip(),
+        "egress_port": _clamp_port(src.get("egress_port"), DEFAULT_TUNNEL_PORT),
+        "egress_proxy_url": str(src.get("egress_proxy_url") or "").strip(),
+        "python_env": str(src.get("python_env") or "").strip(),
+        "workdir": str(src.get("workdir") or "").strip(),
+        "agent_enabled": bool(src.get("agent_enabled", False)),
+        "allowed_gpus": _normalize_allowed_gpus(src.get("allowed_gpus")),
+        "agent_note": str(src.get("agent_note") or "").strip(),
+    }
+
+
+def _normalize_agent_config(cfg):
+    src = cfg if isinstance(cfg, dict) else {}
+    presets = []
+    seen_ids = set()
+    raw_presets = src.get("presets") if isinstance(src.get("presets"), list) else []
+    for idx, p in enumerate(raw_presets):
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or p.get("name") or f"preset-{idx + 1}").strip()
+        name = str(p.get("name") or pid).strip()
+        if not pid or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        enabled_hosts = None
+        if isinstance(p.get("enabled_hosts"), list):
+            enabled_hosts = [str(a).strip() for a in p["enabled_hosts"] if str(a).strip()]
+        host_gpus = {}
+        if isinstance(p.get("host_gpus"), dict):
+            for k, v in p["host_gpus"].items():
+                alias = str(k).strip()
+                if alias:
+                    host_gpus[alias] = _normalize_allowed_gpus(v)
+        presets.append({
+            "id": pid,
+            "name": name,
+            "task_note": str(p.get("task_note") or "").strip(),
+            "enabled_hosts": enabled_hosts,
+            "host_gpus": host_gpus,
+        })
+    auto_path = str(src.get("auto_export_path") or "").strip()
+    if auto_path:
+        auto_path = os.path.expanduser(auto_path)
+    else:
+        auto_path = DEFAULT_PROMPT_EXPORT_PATH
+    transfer_note = (
+        str(src["transfer_note"])
+        if "transfer_note" in src and src["transfer_note"] is not None
+        else DEFAULT_TRANSFER_NOTE
+    )
+    return {
+        "master_host": str(src.get("master_host") or "localhost").strip(),
+        "master_zone": str(src.get("master_zone") or "").strip(),
+        "modelscope_repo": str(src.get("modelscope_repo") or "").strip(),
+        "transfer_note": transfer_note,
+        "extra_rules": str(src.get("extra_rules") or "").strip(),
+        "include_notify_cmd": bool(src.get("include_notify_cmd", True)),
+        "auto_export_enabled": bool(src.get("auto_export_enabled", True)),
+        "auto_export_path": auto_path,
+        "active_preset": str(src.get("active_preset") or "default").strip(),
+        "presets": presets,
+        "local_agent": _normalize_local_agent(src.get("local_agent")),
+    }
+
+
+def _normalize_webhook_config(cfg):
+    src = cfg if isinstance(cfg, dict) else {}
+    provider = str(src.get("provider") or "ntfy").strip()
+    if provider not in ("ntfy", "webhook"):
+        provider = "ntfy"
+    auth_type = str(src.get("ntfy_auth_type") or "none").strip()
+    if auth_type not in ("none", "token", "basic"):
+        auth_type = "none"
+    try:
+        priority = min(max(int(src.get("ntfy_priority") or 3), 1), 5)
+    except (TypeError, ValueError):
+        priority = 3
+    try:
+        cooldown = max(float(src.get("cooldown_minutes") if src.get("cooldown_minutes") is not None else 30), 0.0)
+    except (TypeError, ValueError):
+        cooldown = 30.0
+    try:
+        confirm_samples = min(max(int(src.get("confirm_samples") or 2), 1), 20)
+    except (TypeError, ValueError):
+        confirm_samples = 2
+
+    ev = src.get("events") if isinstance(src.get("events"), dict) else {}
+    try:
+        disk_low_gb = max(float(ev.get("disk_low_gb") if ev.get("disk_low_gb") is not None else 20.0), 0.1)
+    except (TypeError, ValueError):
+        disk_low_gb = 20.0
+    try:
+        gpu_overheat_c = min(max(float(ev.get("gpu_overheat_c") if ev.get("gpu_overheat_c") is not None else 85.0), 40.0), 120.0)
+    except (TypeError, ValueError):
+        gpu_overheat_c = 85.0
+    try:
+        ephemeral_warn_hours = max(float(ev.get("ephemeral_warn_hours") if ev.get("ephemeral_warn_hours") is not None else 2.0), 0.1)
+    except (TypeError, ValueError):
+        ephemeral_warn_hours = 2.0
+
+    raw_headers = src.get("webhook_headers")
+    headers = {}
+    if isinstance(raw_headers, dict):
+        for k, v in raw_headers.items():
+            ks = str(k).strip()
+            if ks:
+                headers[ks] = str(v)
+
+    watched_hosts = []
+    if isinstance(ev.get("watched_hosts"), list):
+        watched_hosts = [str(a).strip() for a in ev["watched_hosts"] if str(a).strip()]
+
+    return {
+        "enabled": bool(src.get("enabled", False)),
+        "provider": provider,
+        "ntfy_server": str(src.get("ntfy_server") or "https://ntfy.sh").strip().rstrip("/"),
+        "ntfy_topic": str(src.get("ntfy_topic") or "").strip().lstrip("/"),
+        "ntfy_auth_type": auth_type,
+        "ntfy_username": str(src.get("ntfy_username") or "").strip(),
+        "ntfy_password": src.get("ntfy_password") or None,
+        "ntfy_token": src.get("ntfy_token") or None,
+        "ntfy_priority": priority,
+        "ntfy_tags": str(src.get("ntfy_tags") if src.get("ntfy_tags") is not None else "computer,bell").strip(),
+        "webhook_url": str(src.get("webhook_url") or "").strip(),
+        "webhook_headers": headers,
+        "webhook_template": str(src.get("webhook_template") or "").strip(),
+        "cooldown_minutes": cooldown,
+        "confirm_samples": confirm_samples,
+        "events": {
+            "gpu_idle": bool(ev.get("gpu_idle", True)),
+            "gpu_idle_watched_only": bool(ev.get("gpu_idle_watched_only", False)),
+            "gpu_idle_allowed_only": bool(ev.get("gpu_idle_allowed_only", True)),
+            "watched_hosts": watched_hosts,
+            "host_offline": bool(ev.get("host_offline", True)),
+            "host_recover": bool(ev.get("host_recover", True)),
+            "disk_low": bool(ev.get("disk_low", True)),
+            "disk_low_gb": disk_low_gb,
+            "gpu_overheat": bool(ev.get("gpu_overheat", False)),
+            "gpu_overheat_c": gpu_overheat_c,
+            "ephemeral_expiring": bool(ev.get("ephemeral_expiring", True)),
+            "ephemeral_warn_hours": ephemeral_warn_hours,
+        },
+    }
+
+
+def public_webhook_config(cfg):
+    """Expose webhook config to UI without raw secrets."""
+    data = dict(_normalize_webhook_config(cfg))
+    data["has_ntfy_password"] = bool(data.get("ntfy_password"))
+    data["has_ntfy_token"] = bool(data.get("ntfy_token"))
+    data.pop("ntfy_password", None)
+    data.pop("ntfy_token", None)
+    return data
 
 
 def _load_secret_key():
@@ -326,27 +582,90 @@ def _decrypt_password(token):
     return bytes(a ^ b for a, b in zip(ciphertext, stream)).decode("utf-8", errors="replace")
 
 
-def _config_payload(hosts, monitor_local=True, metrics=None, local_disk_path=DEFAULT_DISK_PATH):
+def _config_payload(
+    hosts,
+    monitor_local=True,
+    metrics=None,
+    local_disk_path=DEFAULT_DISK_PATH,
+    zones=None,
+    agent_config=None,
+    webhook_config=None,
+):
     normalized_metrics = _normalize_metrics(metrics)
     return {
-        "version": 1,
+        "version": 2,
         "imported_from_ssh": True,
         "ssh_config_path": SSH_CONFIG_PATH,
         "monitor_local": bool(monitor_local),
         "metrics": normalized_metrics,
         "local_disk_path": _normalize_disk_path(local_disk_path),
         "hosts": _dedupe_hosts(hosts, default_metrics=normalized_metrics),
+        "zones": _normalize_zones(zones or []),
+        "agent_config": _normalize_agent_config(agent_config),
+        "webhook_config": _normalize_webhook_config(webhook_config),
     }
 
 
-def save_server_config(hosts, monitor_local=True, metrics=None, local_disk_path=DEFAULT_DISK_PATH):
-    payload = _config_payload(hosts, monitor_local, metrics, local_disk_path)
-    for host in payload["hosts"]:
+def _read_raw_config_file():
+    if not os.path.exists(SERVER_CONFIG_PATH):
+        return {}
+    try:
+        with open(SERVER_CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_server_config(
+    hosts,
+    monitor_local=True,
+    metrics=None,
+    local_disk_path=DEFAULT_DISK_PATH,
+    zones=None,
+    agent_config=None,
+    webhook_config=None,
+):
+    # Preserve extended sections if a caller uses the legacy 4-argument signature.
+    if zones is None or agent_config is None or webhook_config is None:
+        existing_raw = _read_raw_config_file()
+        if zones is None:
+            zones = existing_raw.get("zones", [])
+        if agent_config is None:
+            agent_config = existing_raw.get("agent_config")
+        if webhook_config is None:
+            raw_wh = existing_raw.get("webhook_config") or {}
+            if isinstance(raw_wh, dict):
+                raw_wh = dict(raw_wh)
+                if raw_wh.get("ntfy_password"):
+                    raw_wh["ntfy_password"] = _decrypt_password(raw_wh["ntfy_password"])
+                if raw_wh.get("ntfy_token"):
+                    raw_wh["ntfy_token"] = _decrypt_password(raw_wh["ntfy_token"])
+            webhook_config = raw_wh
+
+    payload = _config_payload(
+        hosts,
+        monitor_local,
+        metrics,
+        local_disk_path,
+        zones=zones,
+        agent_config=agent_config,
+        webhook_config=webhook_config,
+    )
+    disk_payload = json.loads(json.dumps(payload))
+    for host in disk_payload["hosts"]:
         # Never write passwords to disk in plaintext.
         host["password"] = _encrypt_password(host.get("password"))
+    wh_disk = disk_payload.get("webhook_config") or {}
+    if wh_disk.get("ntfy_password"):
+        wh_disk["ntfy_password"] = _encrypt_password(wh_disk.get("ntfy_password"))
+    if wh_disk.get("ntfy_token"):
+        wh_disk["ntfy_token"] = _encrypt_password(wh_disk.get("ntfy_token"))
+
     os.makedirs(os.path.dirname(SERVER_CONFIG_PATH), exist_ok=True)
     with open(SERVER_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+        json.dump(disk_payload, f, indent=2, ensure_ascii=False)
+    return payload
 
 
 def save_config_payload(payload):
@@ -361,7 +680,25 @@ def save_config_payload(payload):
     local_disk_path = _normalize_disk_path(
         payload.get("local_disk_path", payload.get("disk_path", DEFAULT_DISK_PATH))
     )
-    save_server_config(hosts, monitor_local, metrics, local_disk_path)
+    wh = payload.get("webhook_config")
+    if isinstance(wh, dict):
+        wh = dict(wh)
+        if wh.get("ntfy_password"):
+            wh["ntfy_password"] = _decrypt_password(wh["ntfy_password"])
+        if wh.get("ntfy_token"):
+            wh["ntfy_token"] = _decrypt_password(wh["ntfy_token"])
+    for h in hosts:
+        if isinstance(h, dict) and h.get("password"):
+            h["password"] = _decrypt_password(h["password"])
+    return save_server_config(
+        hosts,
+        monitor_local,
+        metrics,
+        local_disk_path,
+        zones=payload.get("zones", []),
+        agent_config=payload.get("agent_config"),
+        webhook_config=wh,
+    )
 
 
 def load_config_payload():
@@ -379,14 +716,13 @@ def load_config_payload():
             payload["monitor_local"],
             payload["metrics"],
             payload["local_disk_path"],
+            zones=payload["zones"],
+            agent_config=payload["agent_config"],
+            webhook_config=payload["webhook_config"],
         )
         return payload
 
-    try:
-        with open(SERVER_CONFIG_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        data = {}
+    data = _read_raw_config_file()
     legacy_disk_path = data.get("disk_path", DEFAULT_DISK_PATH)
     local_disk_path = data.get("local_disk_path", legacy_disk_path)
     metrics = _normalize_metrics(data.get("metrics"))
@@ -399,14 +735,25 @@ def load_config_payload():
         if host.get("password"):
             # Decrypt into memory for use; returns None if unrecoverable.
             host["password"] = _decrypt_password(host["password"])
+
+    raw_wh = data.get("webhook_config") if isinstance(data.get("webhook_config"), dict) else {}
+    wh = _normalize_webhook_config(raw_wh)
+    if wh.get("ntfy_password"):
+        wh["ntfy_password"] = _decrypt_password(wh["ntfy_password"])
+    if wh.get("ntfy_token"):
+        wh["ntfy_token"] = _decrypt_password(wh["ntfy_token"])
+
     return {
-        "version": data.get("version", 1),
+        "version": data.get("version", 2),
         "imported_from_ssh": data.get("imported_from_ssh", True),
         "ssh_config_path": data.get("ssh_config_path", SSH_CONFIG_PATH),
         "monitor_local": bool(data.get("monitor_local", True)),
         "metrics": metrics,
         "local_disk_path": _normalize_disk_path(local_disk_path),
         "hosts": hosts,
+        "zones": _normalize_zones(data.get("zones", [])),
+        "agent_config": _normalize_agent_config(data.get("agent_config")),
+        "webhook_config": wh,
     }
 
 
@@ -505,7 +852,9 @@ def _build_gpus(gpu_part):
             mem_total = float(parts[2])
             mem_used = float(parts[3])
             mem_free = float(parts[4])
-            utilization = float(parts[5])
+            # nvidia-smi reports unsupported readings as "[N/A]"; keep the GPU
+            # visible and mark the reading unknown (None) instead of failing.
+            utilization = _as_float(parts[5])
             gpus.append({
                 "index": int(parts[0]),
                 "name": parts[1],
@@ -514,7 +863,7 @@ def _build_gpus(gpu_part):
                 "memory_free_mb": mem_free,
                 "memory_usage_pct": round(mem_used / mem_total * 100, 1) if mem_total > 0 else 0,
                 "gpu_utilization_pct": utilization,
-                "temperature_c": float(parts[6]),
+                "temperature_c": _as_float(parts[6]),
                 "processes": [],
             })
     return gpus
@@ -1237,14 +1586,37 @@ def query_local_gpu(metrics=None, disk_path=DEFAULT_DISK_PATH):
 
 
 def _sort_results(results):
-    order = {"ok": 0, "no_gpu": 1, "error": 2}
+    order = {"ok": 0, "connecting": 1, "no_gpu": 2, "error": 3}
     results.sort(key=lambda x: (
         0 if x.get("is_local") else 1,
-        order.get(x["status"], 3),
+        order.get(x["status"], 4),
         -len(x.get("gpus", [])),
         x["alias"],
     ))
     return results
+
+
+def _enrich_host_result(result, host_cfg=None, local_agent_cfg=None):
+    """Attach non-secret topology & agent display metadata onto a host result."""
+    enriched = dict(result)
+    if enriched.get("is_local"):
+        la = _normalize_local_agent(local_agent_cfg)
+        enriched["zone"] = la["zone"]
+        enriched["lan_ip"] = la["lan_ip"]
+        enriched["is_ephemeral"] = False
+        enriched["expires_at"] = ""
+        enriched["agent_enabled"] = la["agent_enabled"]
+        enriched["allowed_gpus"] = la["allowed_gpus"]
+        enriched["egress_mode"] = la["egress_mode"]
+    elif host_cfg:
+        enriched["zone"] = host_cfg.get("zone") or ""
+        enriched["lan_ip"] = host_cfg.get("lan_ip") or ""
+        enriched["is_ephemeral"] = bool(host_cfg.get("is_ephemeral", False))
+        enriched["expires_at"] = host_cfg.get("expires_at") or ""
+        enriched["agent_enabled"] = bool(host_cfg.get("agent_enabled", True))
+        enriched["allowed_gpus"] = host_cfg.get("allowed_gpus")
+        enriched["egress_mode"] = host_cfg.get("egress_mode") or "direct"
+    return enriched
 
 
 def _as_float(value):
@@ -1385,7 +1757,15 @@ def _collect_query_hosts():
         if h["alias"] not in hosts_by_alias:
             hosts.append(h)
             hosts_by_alias[h["alias"]] = h
-    return payload["monitor_local"], payload["metrics"], payload["local_disk_path"], hosts, hosts_by_alias
+    local_agent = (payload.get("agent_config") or {}).get("local_agent")
+    return (
+        payload["monitor_local"],
+        payload["metrics"],
+        payload["local_disk_path"],
+        hosts,
+        hosts_by_alias,
+        local_agent,
+    )
 
 
 def iter_gpu_results():
@@ -1394,7 +1774,7 @@ def iter_gpu_results():
     Single code path shared by the cached fetch and the SSE stream. When fully
     consumed, records history for the pass.
     """
-    monitor_local, metrics, local_disk_path, hosts, hosts_by_alias = _collect_query_hosts()
+    monitor_local, metrics, local_disk_path, hosts, hosts_by_alias, local_agent = _collect_query_hosts()
     results = []
     with ThreadPoolExecutor(max_workers=20) as executor:
         futures = {}
@@ -1403,10 +1783,12 @@ def iter_gpu_results():
         for h in hosts:
             futures[executor.submit(query_gpu, h, hosts_by_alias, metrics)] = h
         for future in as_completed(futures):
-            host_result = future.result()
+            cfg_host = futures[future]
+            raw_result = future.result()
+            host_result = _enrich_host_result(raw_result, cfg_host, local_agent)
             results.append(host_result)
             yield host_result
-    record_history(results)
+    record_history([r for r in results if r.get("status") != "connecting"])
 
 
 def fetch_all_gpu_info():
@@ -1592,14 +1974,217 @@ class TunnelManager:
 tunnel_manager = TunnelManager()
 
 
+def _host_probe_signature(host):
+    """Fields that require re-probing a remote host over SSH."""
+    return (
+        host.get("hostname") or host.get("alias"),
+        host.get("port", 22),
+        host.get("user"),
+        host.get("identity_file"),
+        host.get("password"),
+        host.get("proxy_jump"),
+        host.get("proxy_command"),
+        host.get("disk_path", DEFAULT_DISK_PATH),
+        tuple(sorted((host.get("metrics") or {}).items())),
+    )
+
+
+def _host_conn_signature(host):
+    """Connection-target fields (changes reset card to 'connecting' placeholder)."""
+    return (
+        host.get("hostname") or host.get("alias"),
+        host.get("port", 22),
+        host.get("user"),
+        host.get("identity_file"),
+        host.get("password"),
+        host.get("proxy_jump"),
+        host.get("proxy_command"),
+    )
+
+
+def _connecting_placeholder(host, local_agent=None, is_local=False):
+    if is_local:
+        base = {
+            "alias": "localhost",
+            "hostname": socket.gethostname(),
+            "user": CURRENT_USER,
+            "port": 0,
+            "status": "connecting",
+            "error": "正在检测本机状态…",
+            "gpus": [],
+            "system": {},
+            "is_local": True,
+        }
+        return _enrich_host_result(base, None, local_agent)
+    base = {
+        "alias": host["alias"],
+        "hostname": host.get("hostname") or host["alias"],
+        "user": host.get("user") or "unknown",
+        "port": host.get("port", 22),
+        "status": "connecting",
+        "error": "正在连接并检测加速器…",
+        "gpus": [],
+        "system": {},
+    }
+    return _enrich_host_result(base, host, local_agent)
+
+
+def _probe_selected_hosts_async(version, probe_local, dirty_hosts, hosts_by_alias, metrics, local_disk_path, local_agent):
+    """Probe only newly added or modified hosts immediately and patch cache in-place."""
+    if not probe_local and not dirty_hosts:
+        return
+
+    def _worker():
+        probed_results = []
+        with ThreadPoolExecutor(max_workers=min(10, (1 if probe_local else 0) + len(dirty_hosts))) as executor:
+            futures = {}
+            if probe_local:
+                futures[executor.submit(query_local_gpu, metrics, local_disk_path)] = None
+            for h in dirty_hosts:
+                futures[executor.submit(query_gpu, h, hosts_by_alias, metrics)] = h
+            for future in as_completed(futures):
+                cfg_host = futures[future]
+                try:
+                    raw_res = future.result()
+                except Exception as exc:
+                    alias = "localhost" if cfg_host is None else cfg_host["alias"]
+                    raw_res = {
+                        "alias": alias,
+                        "hostname": cfg_host.get("hostname") if cfg_host else socket.gethostname(),
+                        "user": (cfg_host.get("user") if cfg_host else CURRENT_USER) or "unknown",
+                        "port": cfg_host.get("port", 22) if cfg_host else 0,
+                        "status": "error",
+                        "error": str(exc),
+                        "gpus": [],
+                        "system": {},
+                        "is_local": cfg_host is None,
+                    }
+                enriched = _enrich_host_result(raw_res, cfg_host, local_agent)
+                probed_results.append(enriched)
+                with cache_lock:
+                    if _config_version != version:
+                        return
+                    replaced = False
+                    new_list = []
+                    for item in cache["data"]:
+                        if item.get("alias") == enriched["alias"]:
+                            new_list.append(enriched)
+                            replaced = True
+                        else:
+                            new_list.append(item)
+                    if not replaced:
+                        new_list.append(enriched)
+                    cache["data"] = _sort_results(new_list)
+                    cache["last_update"] = time.time()
+        if probed_results:
+            try:
+                record_history(probed_results)
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _reconcile_cache_after_config_change(prev_payload, new_payload):
+    """Synchronously align cache['data'] with saved config and immediately probe changed hosts."""
+    global _config_version
+    prev_hosts = {
+        h["alias"]: h
+        for h in (prev_payload.get("hosts") if isinstance(prev_payload, dict) else [])
+        if h.get("enabled", True)
+    }
+    prev_local = bool(prev_payload.get("monitor_local", True)) if isinstance(prev_payload, dict) else True
+    prev_local_disk = (prev_payload or {}).get("local_disk_path", DEFAULT_DISK_PATH)
+    prev_metrics = (prev_payload or {}).get("metrics") or DEFAULT_METRICS
+
+    enabled_hosts = [h for h in new_payload["hosts"] if h.get("enabled", True)]
+    hosts_by_alias = {h["alias"]: h for h in enabled_hosts}
+    local_agent = (new_payload.get("agent_config") or {}).get("local_agent")
+    monitor_local = bool(new_payload.get("monitor_local", True))
+    metrics = new_payload.get("metrics") or DEFAULT_METRICS
+    local_disk_path = new_payload.get("local_disk_path", DEFAULT_DISK_PATH)
+
+    dirty_hosts = []
+    probe_local = False
+
+    with cache_lock:
+        _config_version += 1
+        version = _config_version
+        existing_by_alias = {item.get("alias"): item for item in cache["data"] if item.get("alias")}
+        reconciled = []
+
+        if monitor_local:
+            local_prev = existing_by_alias.get("localhost")
+            local_changed = (
+                not prev_local
+                or prev_local_disk != local_disk_path
+                or tuple(sorted(prev_metrics.items())) != tuple(sorted(metrics.items()))
+                or local_prev is None
+            )
+            if local_prev is None:
+                reconciled.append(_connecting_placeholder(None, local_agent, is_local=True))
+                probe_local = True
+            else:
+                reconciled.append(_enrich_host_result(local_prev, None, local_agent))
+                if local_changed:
+                    probe_local = True
+
+        for h in enabled_hosts:
+            alias = h["alias"]
+            cached_item = existing_by_alias.get(alias)
+            prev_h = prev_hosts.get(alias)
+            if cached_item is None or prev_h is None or _host_conn_signature(prev_h) != _host_conn_signature(h):
+                reconciled.append(_connecting_placeholder(h, local_agent, is_local=False))
+                dirty_hosts.append(h)
+            else:
+                reconciled.append(_enrich_host_result(cached_item, h, local_agent))
+                if _host_probe_signature(prev_h) != _host_probe_signature(h):
+                    dirty_hosts.append(h)
+
+        # Preserve already-discovered Gadi compute nodes if any login node remains enabled
+        for alias, item in existing_by_alias.items():
+            if alias == "localhost" or alias in hosts_by_alias:
+                continue
+            if str(item.get("hostname") or "").endswith(".gadi.nci.org.au"):
+                reconciled.append(item)
+
+        cache["data"] = _sort_results(reconciled)
+        cache["last_update"] = time.time()
+
+    _probe_selected_hosts_async(
+        version, probe_local, dirty_hosts, hosts_by_alias, metrics, local_disk_path, local_agent
+    )
+
+
+def _run_refresh_callbacks(data):
+    if not _on_refresh_callbacks:
+        return
+    try:
+        cfg_payload = load_config_payload()
+    except Exception:
+        return
+    for fn in list(_on_refresh_callbacks):
+        try:
+            fn(data, cfg_payload)
+        except Exception:
+            app.logger.exception("Refresh callback failed")
+
+
 def _do_background_refresh():
-    """Run fetch_all_gpu_info and update cache; reset _bg_refresh_running flag when done."""
+    """Run fetch_all_gpu_info and update cache; discard stale-version full passes."""
     global _bg_refresh_running
     try:
-        data = fetch_all_gpu_info()
         with cache_lock:
-            cache["data"] = data
-            cache["last_update"] = time.time()
+            start_version = _config_version
+        data = fetch_all_gpu_info()
+        applied = False
+        with cache_lock:
+            if _config_version == start_version:
+                cache["data"] = data
+                cache["last_update"] = time.time()
+                applied = True
+        if applied:
+            _run_refresh_callbacks(data)
     finally:
         with _bg_refresh_lock:
             _bg_refresh_running = False
@@ -1659,35 +2244,68 @@ def api_gpus():
     return jsonify({"hosts": data, "updated_at": last_update})
 
 
+def _public_config_response(saved):
+    with cache_lock:
+        cached_hosts = list(cache["data"])
+        updated_at = cache["last_update"]
+    return {
+        "hosts": [public_host_config(h) for h in saved["hosts"]],
+        "monitor_local": saved["monitor_local"],
+        "metrics": saved["metrics"],
+        "local_disk_path": saved["local_disk_path"],
+        "zones": saved.get("zones", []),
+        "agent_config": saved.get("agent_config", _normalize_agent_config(None)),
+        "webhook_config": public_webhook_config(saved.get("webhook_config")),
+        "config_path": SERVER_CONFIG_PATH,
+        "ssh_config_path": SSH_CONFIG_PATH,
+        "cached_hosts": cached_hosts,
+        "updated_at": updated_at,
+    }
+
+
+def _maybe_auto_export_prompt(saved_payload):
+    """Write CLUSTER_PROMPT.md automatically if auto_export_enabled is True."""
+    agent_cfg = (saved_payload or {}).get("agent_config") or {}
+    if not agent_cfg.get("auto_export_enabled", True):
+        return None
+    export_path = agent_cfg.get("auto_export_path")
+    if not export_path:
+        return None
+    try:
+        from .prompt_builder import write_agent_prompt_file
+        with cache_lock:
+            live_hosts = list(cache["data"])
+        return write_agent_prompt_file(saved_payload, live_hosts=live_hosts)
+    except ImportError:
+        return None
+    except Exception:
+        app.logger.exception("Failed to auto-export agent prompt")
+        return None
+
+
 @app.route("/api/config/hosts", methods=["GET"])
 def api_config_hosts():
     payload = load_config_payload()
-    hosts = [public_host_config(h) for h in payload["hosts"]]
-    return jsonify({
-        "hosts": hosts,
-        "monitor_local": payload["monitor_local"],
-        "metrics": payload["metrics"],
-        "local_disk_path": payload["local_disk_path"],
-        "config_path": SERVER_CONFIG_PATH,
-        "ssh_config_path": SSH_CONFIG_PATH,
-    })
+    return jsonify(_public_config_response(payload))
 
 
 @app.route("/api/config/hosts", methods=["POST"])
 def api_save_config_hosts():
     payload = request.get_json(silent=True) or {}
-    hosts = payload.get("hosts", [])
+    prev_payload = load_config_payload()
+
+    hosts = payload.get("hosts", prev_payload["hosts"])
     if not isinstance(hosts, list):
         return jsonify({"error": "hosts must be a list"}), 400
 
-    monitor_local = bool(payload.get("monitor_local", True))
-    metrics = _normalize_metrics(payload.get("metrics"))
+    monitor_local = bool(payload.get("monitor_local", prev_payload["monitor_local"]))
+    metrics = _normalize_metrics(payload.get("metrics", prev_payload["metrics"]))
     local_disk_path = _normalize_disk_path(
-        payload.get("local_disk_path", payload.get("disk_path", DEFAULT_DISK_PATH))
+        payload.get("local_disk_path", payload.get("disk_path", prev_payload["local_disk_path"]))
     )
     existing_passwords = {
         h["alias"]: h.get("password")
-        for h in load_server_config()
+        for h in prev_payload["hosts"]
         if h.get("password")
     }
     normalized = []
@@ -1699,16 +2317,36 @@ def api_save_config_hosts():
             merged["password"] = existing_passwords.get(str(merged.get("alias") or "").strip())
         normalized.append(_normalize_host_config(merged, default_metrics=metrics))
 
-    save_server_config(normalized, monitor_local, metrics, local_disk_path)
-    _invalidate_cache()
-    tunnel_manager.sync(load_server_config())
-    return jsonify({
-        "hosts": [public_host_config(h) for h in load_server_config()],
-        "monitor_local": get_monitor_local(),
-        "metrics": get_metric_config(),
-        "local_disk_path": get_local_disk_path_config(),
-        "config_path": SERVER_CONFIG_PATH,
-    })
+    zones = payload.get("zones") if "zones" in payload else prev_payload.get("zones", [])
+    agent_config = payload.get("agent_config") if "agent_config" in payload else prev_payload.get("agent_config")
+
+    prev_wh = prev_payload.get("webhook_config") or {}
+    if "webhook_config" in payload and isinstance(payload.get("webhook_config"), dict):
+        merged_wh = dict(payload["webhook_config"])
+        if merged_wh.get("ntfy_password") == "__KEEP__":
+            merged_wh["ntfy_password"] = prev_wh.get("ntfy_password")
+        if merged_wh.get("ntfy_token") == "__KEEP__":
+            merged_wh["ntfy_token"] = prev_wh.get("ntfy_token")
+        webhook_config = _normalize_webhook_config(merged_wh)
+    else:
+        webhook_config = prev_wh
+
+    saved = save_server_config(
+        normalized,
+        monitor_local,
+        metrics,
+        local_disk_path,
+        zones=zones,
+        agent_config=agent_config,
+        webhook_config=webhook_config,
+    )
+    _reconcile_cache_after_config_change(prev_payload, saved)
+    tunnel_manager.sync(saved["hosts"])
+    exported_path = _maybe_auto_export_prompt(saved)
+    resp = _public_config_response(saved)
+    if exported_path:
+        resp["exported_prompt_path"] = exported_path
+    return jsonify(resp)
 
 
 @app.route("/api/tunnels")
@@ -1719,7 +2357,7 @@ def api_tunnels():
 @app.route("/api/config/export", methods=["GET"])
 def api_export_config():
     payload = load_config_payload()
-    body = json.dumps(payload, indent=2)
+    body = json.dumps(payload, indent=2, ensure_ascii=False)
     return Response(
         body,
         mimetype="application/json",
@@ -1730,36 +2368,27 @@ def api_export_config():
 @app.route("/api/config/import", methods=["POST"])
 def api_import_config():
     payload = request.get_json(silent=True)
+    prev_payload = load_config_payload()
     try:
-        save_config_payload(payload)
+        saved = save_config_payload(payload)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-    _invalidate_cache()
-    tunnel_manager.sync(load_server_config())
-    saved = load_config_payload()
-    return jsonify({
-        "hosts": [public_host_config(h) for h in saved["hosts"]],
-        "monitor_local": saved["monitor_local"],
-        "metrics": saved["metrics"],
-        "local_disk_path": saved["local_disk_path"],
-        "config_path": SERVER_CONFIG_PATH,
-    })
+    _reconcile_cache_after_config_change(prev_payload, saved)
+    tunnel_manager.sync(saved["hosts"])
+    _maybe_auto_export_prompt(saved)
+    return jsonify(_public_config_response(saved))
 
 
 @app.route("/api/config/import-ssh", methods=["POST"])
 def api_import_ssh_config():
     payload = request.get_json(silent=True) or {}
-    hosts = import_ssh_hosts(replace=bool(payload.get("replace")))
-    _invalidate_cache()
-    tunnel_manager.sync(load_server_config())
-    return jsonify({
-        "hosts": [public_host_config(h) for h in hosts],
-        "monitor_local": get_monitor_local(),
-        "metrics": get_metric_config(),
-        "local_disk_path": get_local_disk_path_config(),
-        "config_path": SERVER_CONFIG_PATH,
-        "ssh_config_path": SSH_CONFIG_PATH,
-    })
+    prev_payload = load_config_payload()
+    import_ssh_hosts(replace=bool(payload.get("replace")))
+    saved = load_config_payload()
+    _reconcile_cache_after_config_change(prev_payload, saved)
+    tunnel_manager.sync(saved["hosts"])
+    _maybe_auto_export_prompt(saved)
+    return jsonify(_public_config_response(saved))
 
 
 @app.route("/api/config/test", methods=["POST"])
@@ -1805,30 +2434,206 @@ def api_history():
 
 @app.route("/api/refresh")
 def api_refresh():
-    """Force a synchronous refresh and return fresh data."""
+    """Force a synchronous refresh and return fresh data without holding cache_lock during SSH."""
     with cache_lock:
-        cache["data"] = fetch_all_gpu_info()
-        cache["last_update"] = time.time()
+        start_version = _config_version
+    fresh = fetch_all_gpu_info()
+    with cache_lock:
+        if _config_version == start_version:
+            cache["data"] = fresh
+            cache["last_update"] = time.time()
         return jsonify({"hosts": cache["data"], "updated_at": cache["last_update"]})
+
+
+@app.route("/api/refresh/<path:alias>", methods=["POST"])
+def api_refresh_single_host(alias):
+    """Probe a single configured host immediately and patch cache['data']."""
+    alias = alias.strip()
+    cfg = load_config_payload()
+    local_agent = (cfg.get("agent_config") or {}).get("local_agent")
+    metrics = cfg.get("metrics") or DEFAULT_METRICS
+    with cache_lock:
+        start_version = _config_version
+
+    if alias == "localhost" and cfg.get("monitor_local", True):
+        raw = query_local_gpu(metrics, cfg.get("local_disk_path", DEFAULT_DISK_PATH))
+        enriched = _enrich_host_result(raw, None, local_agent)
+    else:
+        enabled_hosts = [h for h in cfg["hosts"] if h.get("enabled", True)]
+        hosts_by_alias = {h["alias"]: h for h in enabled_hosts}
+        target = hosts_by_alias.get(alias)
+        if not target:
+            return jsonify({"error": f"host '{alias}' not found or disabled"}), 404
+        raw = query_gpu(target, hosts_by_alias, metrics)
+        enriched = _enrich_host_result(raw, target, local_agent)
+
+    with cache_lock:
+        if _config_version == start_version:
+            replaced = False
+            updated = []
+            for item in cache["data"]:
+                if item.get("alias") == alias:
+                    updated.append(enriched)
+                    replaced = True
+                else:
+                    updated.append(item)
+            if not replaced:
+                updated.append(enriched)
+            cache["data"] = _sort_results(updated)
+            cache["last_update"] = time.time()
+        current_hosts = list(cache["data"])
+        updated_at = cache["last_update"]
+
+    try:
+        record_history([enriched])
+    except Exception:
+        pass
+    return jsonify({"host": enriched, "hosts": current_hosts, "updated_at": updated_at})
 
 
 @app.route("/api/stream")
 def api_stream():
     """SSE endpoint: streams each host result as it arrives, then a 'done' event."""
     def generate():
+        with cache_lock:
+            start_version = _config_version
         results = []
         for host_result in iter_gpu_results():
             results.append(host_result)
             yield f"data: {json.dumps({'host': host_result})}\n\n"
 
-        # Update cache with fresh streamed data
+        # Update cache with fresh streamed data if config hasn't changed mid-stream
         sorted_results = _sort_results(results)
         updated_at = time.time()
         with cache_lock:
-            cache["data"] = sorted_results
-            cache["last_update"] = updated_at
+            if _config_version == start_version:
+                cache["data"] = sorted_results
+                cache["last_update"] = updated_at
+            else:
+                updated_at = cache["last_update"]
 
         yield f"data: {json.dumps({'done': True, 'updated_at': updated_at})}\n\n"
 
     return Response(generate(), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ── Agent Prompt & Webhook Notification Endpoints ─────────────────────────────
+from .notifier import notification_monitor, send_notification
+from .prompt_builder import build_agent_prompt, write_agent_prompt_file
+
+register_refresh_callback(notification_monitor.evaluate)
+
+
+@app.route("/api/agent/prompt", methods=["GET"])
+def api_get_agent_prompt():
+    cfg = load_config_payload()
+    preset_id = request.args.get("preset") or None
+    sync = str(request.args.get("sync") or "").strip() in ("1", "true", "yes")
+    download = str(request.args.get("download") or "").strip() in ("1", "true", "yes")
+    with cache_lock:
+        live_hosts = list(cache["data"])
+    md = build_agent_prompt(cfg, live_hosts=live_hosts, preset_id=preset_id)
+    synced_path = None
+    if sync:
+        synced_path = write_agent_prompt_file(cfg, live_hosts=live_hosts, preset_id=preset_id)
+    if download:
+        return Response(
+            md,
+            mimetype="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": "attachment; filename=CLUSTER_PROMPT.md"},
+        )
+    return jsonify({
+        "markdown": md,
+        "preset": preset_id or (cfg.get("agent_config") or {}).get("active_preset") or "default",
+        "auto_export_path": (cfg.get("agent_config") or {}).get("auto_export_path") or DEFAULT_PROMPT_EXPORT_PATH,
+        "synced_path": synced_path,
+    })
+
+
+@app.route("/api/agent/prompt/preview", methods=["POST"])
+def api_preview_agent_prompt():
+    body = request.get_json(silent=True) or {}
+    saved = load_config_payload()
+    metrics = _normalize_metrics(body.get("metrics", saved["metrics"]))
+    raw_hosts = body.get("hosts", saved["hosts"])
+    hosts = _dedupe_hosts(raw_hosts if isinstance(raw_hosts, list) else saved["hosts"], default_metrics=metrics)
+    draft_payload = {
+        "monitor_local": bool(body.get("monitor_local", saved["monitor_local"])),
+        "local_disk_path": _normalize_disk_path(body.get("local_disk_path", saved["local_disk_path"])),
+        "metrics": metrics,
+        "hosts": hosts,
+        "zones": _normalize_zones(body.get("zones", saved.get("zones", []))),
+        "agent_config": _normalize_agent_config(body.get("agent_config", saved.get("agent_config"))),
+        "webhook_config": _normalize_webhook_config(body.get("webhook_config", saved.get("webhook_config"))),
+    }
+    preset_id = body.get("preset") or None
+    with cache_lock:
+        live_hosts = list(cache["data"])
+    md = build_agent_prompt(draft_payload, live_hosts=live_hosts, preset_id=preset_id)
+    return jsonify({
+        "markdown": md,
+        "auto_export_path": draft_payload["agent_config"]["auto_export_path"],
+    })
+
+
+@app.route("/api/agent/prompt/export", methods=["POST"])
+def api_export_agent_prompt_file():
+    body = request.get_json(silent=True) or {}
+    cfg = load_config_payload()
+    preset_id = body.get("preset") or None
+    target_path = body.get("path") or None
+    with cache_lock:
+        live_hosts = list(cache["data"])
+    try:
+        written = write_agent_prompt_file(
+            cfg, live_hosts=live_hosts, preset_id=preset_id, target_path=target_path
+        )
+    except OSError as e:
+        return jsonify({"error": f"写入提示词文件失败: {e}"}), 500
+    md = build_agent_prompt(cfg, live_hosts=live_hosts, preset_id=preset_id)
+    return jsonify({"ok": True, "path": written, "markdown": md})
+
+
+@app.route("/api/notify/test", methods=["POST"])
+def api_notify_test():
+    body = request.get_json(silent=True) or {}
+    saved = load_config_payload()
+    saved_wh = saved.get("webhook_config") or {}
+    draft_wh = body.get("webhook_config")
+    if isinstance(draft_wh, dict):
+        merged = dict(draft_wh)
+        if merged.get("ntfy_password") == "__KEEP__":
+            merged["ntfy_password"] = saved_wh.get("ntfy_password")
+        if merged.get("ntfy_token") == "__KEEP__":
+            merged["ntfy_token"] = saved_wh.get("ntfy_token")
+        wh = _normalize_webhook_config(merged)
+    else:
+        wh = saved_wh
+
+    title = body.get("title") or "gnvitop 通知测试"
+    message = body.get("message") or f"来自 gnvitop ({socket.gethostname()}) 的测试消息：Webhook / ntfy 连通正常！"
+    ok, detail = send_notification(wh, title=title, message=message, event_type="test", host=socket.gethostname())
+    status_code = 200 if ok else 400
+    return jsonify({"ok": ok, "detail": detail}), status_code
+
+
+@app.route("/api/notify/send", methods=["POST"])
+def api_notify_send():
+    body = request.get_json(silent=True) or {}
+    cfg = load_config_payload()
+    wh = cfg.get("webhook_config") or {}
+    title = str(body.get("title") or "gnvitop Agent 通知").strip()
+    message = str(body.get("message") or "").strip()
+    if not message:
+        return jsonify({"ok": False, "error": "message is required"}), 400
+    ok, detail = send_notification(
+        wh,
+        title=title,
+        message=message,
+        event_type=str(body.get("event") or "agent"),
+        host=str(body.get("host") or socket.gethostname()),
+        priority=body.get("priority"),
+        tags=body.get("tags"),
+    )
+    return jsonify({"ok": ok, "detail": detail}), (200 if ok else 400)

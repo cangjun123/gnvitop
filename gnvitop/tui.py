@@ -135,8 +135,9 @@ def _draw(stdscr, data, loading, last_update, next_refresh, refresh_interval):
                 gpu_name  = gpu["name"]
 
                 mem_cp  = _usage_pair(mem_pct)
-                gpu_cp  = _usage_pair(gpu_pct)
-                temp_cp = _temp_pair(temp)
+                # None means nvidia-smi reported the reading as [N/A].
+                gpu_cp  = _usage_pair(gpu_pct) if gpu_pct is not None else 5
+                temp_cp = _temp_pair(temp) if temp is not None else 5
 
                 col = 0
                 prefix = f"    GPU{gpu['index']} {gpu_name[:16]:<16} "
@@ -155,14 +156,14 @@ def _draw(stdscr, data, loading, last_update, next_refresh, refresh_interval):
                 # GPU utilization bar
                 _safe_addstr(stdscr, row, col, "GPU ", WHITE)
                 col += 4
-                _safe_addstr(stdscr, row, col, _bar(gpu_pct, bar_w), curses.color_pair(gpu_cp))
+                _safe_addstr(stdscr, row, col, _bar(gpu_pct or 0, bar_w), curses.color_pair(gpu_cp))
                 col += bar_w
-                gpu_str = f" {gpu_pct:3.0f}% "
+                gpu_str = f" {gpu_pct:3.0f}% " if gpu_pct is not None else " N/A "
                 _safe_addstr(stdscr, row, col, gpu_str, curses.color_pair(gpu_cp))
                 col += len(gpu_str)
 
                 # Temperature
-                temp_str = f"{int(temp)}\u00b0C"
+                temp_str = f"{int(temp)}\u00b0C" if temp is not None else "N/A"
                 _safe_addstr(stdscr, row, col, temp_str, curses.color_pair(temp_cp))
 
                 row += 1
