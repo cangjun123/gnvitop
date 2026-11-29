@@ -70,42 +70,46 @@ _GPU_QUERY = (
     "utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>/dev/null"
 )
 _PROC_QUERY = (
-    r"nvidia-smi pmon -c 1 -s m 2>/dev/null | tail -n +3"
-    r" | while read -r gpu pid type mem cmd; do"
-    r' if [ -n "$pid" ] && [ "$pid" != "-" ]; then'
-    r' [ "$mem" = "-" ] && mem=0;'
-    r" ps_line=$(ps -ww -o user:32=,etimes=,args= -p \"$pid\" 2>/dev/null | head -n 1 | tr '\r\n\t' '   ');"
-    r' if [ -n "$ps_line" ]; then'
-    r' printf "%s\n" "$ps_line" | { read -r user etimes fullcmd; printf "%s,%s,%s,%s,%s,%.260s\n" "$pid" "$gpu" "$mem" "$user" "${etimes:-0}" "${fullcmd:-$cmd}"; };'
-    r" else"
-    r" user=$(ps -o user= -p \"$pid\" 2>/dev/null | tr -d ' ');"
-    r' printf "%s,%s,%s,%s,0,%s\n" "$pid" "$gpu" "$mem" "$user" "$cmd";'
-    r" fi; fi; done"
+    "nvidia-smi pmon -c 1 -s m 2>/dev/null | tail -n +3"
+    " | while read -r gpu pid type mem cmd; do"
+    ' if [ -n "$pid" ] && [ "$pid" != "-" ]; then'
+    ' [ "$mem" = "-" ] && mem=0;'
+    ' user=$(stat -c "%U" "/proc/$pid" 2>/dev/null);'
+    ' if [ -z "$user" ] || [ "$user" = "UNKNOWN" ]; then'
+    ' user=$(ps -o user= -p "$pid" 2>/dev/null | tr -d " ");'
+    " fi;"
+    ' etimes=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d " ");'
+    ' fullcmd=$(ps -ww -o args= -p "$pid" 2>/dev/null | head -n 1 | tr "\\r\\n\\t" "   ");'
+    ' [ -z "$fullcmd" ] && fullcmd=$(ps -o comm= -p "$pid" 2>/dev/null | tr -d " ");'
+    ' [ -z "$fullcmd" ] && fullcmd="$cmd";'
+    ' printf "%s,%s,%s,%s,%s,%s\\n" "$pid" "$gpu" "$mem" "$user" "${etimes:-0}" "$fullcmd";'
+    " fi; done"
 )
 
 # ── TPU queries (Google Cloud TPU) ───────────────────────────────────────────
 _TPU_CHIP_QUERY = "ls /dev/accel* 2>/dev/null | wc -l"
 _TPU_PROC_QUERY = (
-    "ps -ww -eo pid=,user:32=,etimes=,comm=,args= 2>/dev/null"
-    " | awk '$4 ~ /python/ {pid=$1; user=$2; et=$3; $1=$2=$3=$4=\"\"; sub(/^[[:space:]]+/, \"\"); printf \"%s,0,0,%s,%s,%.260s\\n\", pid, user, et, $0}'"
+    "{ ps -ww -eo pid=,user:32=,etimes=,comm=,args= 2>/dev/null || ps -eo pid=,user=,etimes=,comm=,args= 2>/dev/null; }"
+    " | awk '$4 ~ /python/ {pid=$1; user=$2; et=$3; $1=$2=$3=$4=\"\"; sub(/^[[:space:]]+/, \"\"); printf \"%s,0,0,%s,%s,%s\\n\", pid, user, et, $0}'"
     " | head -10"
 )
 
 # ── mx-smi queries (沐曦 MetaX GPUs) ─────────────────────────────────────────
 _MX_PROC_QUERY = (
-    r"mx-smi --show-all-process 2>/dev/null"
-    r" | grep -E '^\|[[:space:]]+[0-9]'"
-    r" | sed 's/|//g'"
-    r" | awk '{print $1, $2, $NF}'"
-    r" | while read -r gpu_idx pid mem; do"
-    r' if [ -n "$pid" ]; then'
-    r" ps_line=$(ps -ww -o user:32=,etimes=,args= -p \"$pid\" 2>/dev/null | head -n 1 | tr '\r\n\t' '   ');"
-    r' if [ -n "$ps_line" ]; then'
-    r' printf "%s\n" "$ps_line" | { read -r user etimes fullcmd; printf "%s,%s,%s,%s,%s,%.260s\n" "$gpu_idx" "$pid" "$mem" "$user" "${etimes:-0}" "$fullcmd"; };'
-    r" else"
-    r" user=$(ps -o user= -p \"$pid\" 2>/dev/null | tr -d ' ');"
-    r' printf "%s,%s,%s,%s,0,\n" "$gpu_idx" "$pid" "$mem" "$user";'
-    r" fi; fi; done"
+    "mx-smi --show-all-process 2>/dev/null"
+    " | grep -E '^\\|[[:space:]]+[0-9]'"
+    " | sed 's/|//g'"
+    " | awk '{print $1, $2, $NF}'"
+    " | while read -r gpu_idx pid mem; do"
+    ' if [ -n "$pid" ]; then'
+    ' user=$(stat -c "%U" "/proc/$pid" 2>/dev/null);'
+    ' if [ -z "$user" ] || [ "$user" = "UNKNOWN" ]; then'
+    ' user=$(ps -o user= -p "$pid" 2>/dev/null | tr -d " ");'
+    " fi;"
+    ' etimes=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d " ");'
+    ' fullcmd=$(ps -ww -o args= -p "$pid" 2>/dev/null | head -n 1 | tr "\\r\\n\\t" "   ");'
+    ' printf "%s,%s,%s,%s,%s,%s\\n" "$gpu_idx" "$pid" "$mem" "$user" "${etimes:-0}" "$fullcmd";'
+    " fi; done"
 )
 
 _UNIFIED_SPLIT = "===GNVITOP_SYS_SPLIT==="
@@ -949,8 +953,8 @@ def _parse_elapsed_and_cmd(tail_parts):
     if not tail_parts:
         return None, ""
     if len(tail_parts) >= 2 and tail_parts[0].strip().isdigit():
-        return int(tail_parts[0].strip()), tail_parts[1].strip()
-    return None, ",".join(tail_parts).strip()
+        return int(tail_parts[0].strip()), tail_parts[1].strip()[:300]
+    return None, ",".join(tail_parts).strip()[:300]
 
 
 def _attach_mx_processes(gpus, proc_output):
@@ -1144,14 +1148,14 @@ if os.name == "nt":
         try:
             output = subprocess.run(
                 ["tasklist", "/V", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=60,
+                capture_output=True, text=True, errors="replace", timeout=60,
                 creationflags=_WIN_NO_WINDOW,
             ).stdout
             for line in output.splitlines():
                 cols = next(_csv.reader([line]), [])
                 if len(cols) > 6 and cols[1].isdigit() and cols[6]:
                     user = cols[6].split("\\")[-1]
-                    if user and user != "N/A":
+                    if user and user not in ("N/A", "暂缺"):
                         users[int(cols[1])] = user
         except Exception:
             pass

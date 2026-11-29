@@ -707,6 +707,14 @@ class Phase2PoolHangAndSshMeshTests(unittest.TestCase):
         self.assertIsNone(p1["elapsed_seconds"])
         self.assertEqual(p1["command"], "python legacy_5col.py")
 
+        # Regression guard: remote shell process queries must NEVER contain literal '\"$pid\"'
+        # (raw-string escaping bug that broke `ps -p` and turned all process users into "unknown").
+        for query_str in (server._PROC_QUERY, server._MX_PROC_QUERY, server._TPU_PROC_QUERY, server.COMBINED_CMD):
+            self.assertNotIn(r'\"$pid\"', query_str)
+        self.assertIn('ps -o user= -p "$pid"', server._PROC_QUERY)
+        self.assertIn('ps -o user= -p "$pid"', server._MX_PROC_QUERY)
+        self.assertIn('stat -c "%U" "/proc/$pid"', server._PROC_QUERY)
+
     def test_gpu_hang_annotation_and_notifier_alert(self):
         t0 = 1796000000.0
         sample = {
