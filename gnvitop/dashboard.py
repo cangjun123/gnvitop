@@ -1818,7 +1818,7 @@ let agentConfig = {
   active_preset: 'default',
   presets: [],
   local_agent: {
-    zone: '', lan_ip: '', egress_mode: 'direct', egress_peer: '', egress_port: 7890,
+    zone: '', lan_ip: '', tailscale_ip: '', egress_mode: 'direct', egress_peer: '', egress_port: 7890,
     egress_proxy_url: '', python_env: '', workdir: '', agent_enabled: false, allowed_gpus: null, agent_note: ''
   },
   prompt_options: {
@@ -2037,7 +2037,7 @@ function switchManagerTab(tab) {
 // ── Load & Save Full Config ──
 function applyLoadedConfig(data) {
   serverConfigs = (data.hosts || []).map(h => Object.assign({
-    zone: '', lan_ip: '', egress_mode: h.tunnel_enabled ? 'tunnel' : 'direct',
+    zone: '', lan_ip: '', tailscale_ip: '', egress_mode: h.tunnel_enabled ? 'tunnel' : 'direct',
     egress_peer: '', egress_port: 7890, egress_proxy_url: '',
     python_env: '', workdir: '', is_ephemeral: false, expires_at: '',
     agent_enabled: true, allowed_gpus: null, agent_note: '', password: ''
@@ -2104,6 +2104,7 @@ function serializeHostForSave(host) {
     tunnel_port: parseInt(host.tunnel_port || 7890, 10),
     zone: (host.zone || '').trim(),
     lan_ip: (host.lan_ip || '').trim(),
+    tailscale_ip: (host.tailscale_ip || '').trim(),
     egress_mode: host.egress_mode || 'direct',
     egress_peer: (host.egress_peer || '').trim(),
     egress_port: parseInt(host.egress_port || 7890, 10),
@@ -2205,7 +2206,8 @@ function renderServerSidebar() {
   }
   const rows = serverConfigs.map((h, idx) => ({h, idx})).filter(({h}) => {
     if (!q) return true;
-    return [h.alias, h.hostname, h.user, h.zone, h.lan_ip].some(v => String(v || '').toLowerCase().includes(q));
+    const liveH = (lastData?.hosts || []).find(x => x.alias === h.alias);
+    return [h.alias, h.hostname, h.user, h.zone, h.lan_ip, h.tailscale_ip, liveH?.tailscale_ip].some(v => String(v || '').toLowerCase().includes(q));
   });
   if (!rows.length) {
     container.innerHTML = '<div style="padding:18px 10px;font-size:12px;color:var(--text-subtle);text-align:center">没有匹配的服务器</div>';
@@ -2252,6 +2254,8 @@ function renderServerDetail() {
   }
   const metrics = normalizeMetricConfig(host.metrics || metricSettings);
   const egress = host.egress_mode || (host.tunnel_enabled ? 'tunnel' : 'direct');
+  const liveHost = (lastData?.hosts || []).find(x => x.alias === host.alias);
+  const autoTsIp = (liveHost && (liveHost.auto_tailscale_ip || liveHost.tailscale_ip)) || '';
   const peerOptions = serverConfigs
     .filter((_, i) => i !== idx)
     .map(p => `<option value="${escapeHtml(p.alias)}" ${host.egress_peer === p.alias ? 'selected' : ''}>${escapeHtml(p.alias)}${p.lan_ip ? ' (' + escapeHtml(p.lan_ip) + ')' : (p.hostname ? ' (' + escapeHtml(p.hostname) + ')' : '')}</option>`)
@@ -2357,7 +2361,16 @@ function renderServerDetail() {
         <div class="field">
           <label>同网段局域网内网 IP（选填）</label>
           <input class="f-input" value="${escapeHtml(host.lan_ip)}" placeholder="例如：192.168.2.25（供同网段 rsync 或作代理源）" oninput="updateSrv(${idx}, 'lan_ip', this.value)">
-          <span class="field-hint">即使主控通过 Tailscale 连它，填上它的局域网 IP 也能让同网段机器高速互访。</span>
+          <span class="field-hint">同网段机器互访、免密打通与借道代理优先走该内网 IP。</span>
+        </div>
+        <div class="field full">
+          <label>Tailscale 地址 / IP（选填，留空可由探针自动识别）</label>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input class="f-input" style="flex:1;min-width:240px" value="${escapeHtml(host.tailscale_ip || '')}" placeholder="${autoTsIp ? '已自动识别：' + escapeHtml(autoTsIp) + '（留空即自动使用，也可手填覆盖）' : '例如：100.88.1.12（连接地址填了局域网 IP 时可在此单独记录 Tailscale 地址）'}" oninput="updateSrv(${idx}, 'tailscale_ip', this.value)">
+            ${(!host.tailscale_ip && autoTsIp) ? `<button type="button" class="btn-secondary" onclick="updateSrv(${idx}, 'tailscale_ip', '${escapeHtml(autoTsIp)}'); renderServerDetail();">填入自动识别值 (${escapeHtml(autoTsIp)})</button>` : ''}
+            ${(host.tailscale_ip || autoTsIp) ? `<button type="button" class="btn-secondary" onclick="copyAddressValue('${escapeHtml(host.tailscale_ip || autoTsIp)}', 'Tailscale 地址')">复制 TS 地址</button>` : ''}
+          </div>
+          <span class="field-hint">跨网段免密互通、看板卡片展示与 Agent 提示词变量 <code>{{tailscale_ip}}</code> 均会自动读取此地址。</span>
         </div>
 
         <div class="field full">
@@ -2483,6 +2496,7 @@ function addServerConfig() {
     tunnel_port: 7890,
     zone: '',
     lan_ip: '',
+    tailscale_ip: '',
     egress_mode: 'direct',
     egress_peer: '',
     egress_port: 7890,
@@ -2509,6 +2523,7 @@ function cloneServerConfig(index) {
   while (serverConfigs.some(h => h.alias === `${src.alias}-${n}`)) n++;
   copy.alias = `${src.alias}-${n}`;
   copy.lan_ip = '';
+  copy.tailscale_ip = '';
   serverConfigs.splice(index + 1, 0, copy);
   selectedServerIndex = index + 1;
   markDirty(true);
@@ -2735,6 +2750,7 @@ async function submitQuickSshAdd() {
     tunnel_port: 7890,
     zone,
     lan_ip: '',
+    tailscale_ip: '',
     egress_mode: 'direct',
     egress_peer: '',
     egress_port: 7890,
@@ -3380,6 +3396,7 @@ function renderAgentStudio() {
     ['{{cmd_block}}', '整块：启动参考命令（开启启动命令时生效）'],
     ['{{hostname}}', '连接地址 HostName'],
     ['{{lan_ip}}', '同网段内网 IP'],
+    ['{{tailscale_ip}}', 'Tailscale 地址/IP（含自动识别）'],
     ['{{proxy_url}}', '解析后的 HTTP 代理 URL'],
     ['{{python_env}}', 'Python 环境路径'],
     ['{{workdir}}', '工作目录'],
@@ -3957,6 +3974,14 @@ function renderGeneralPane() {
           <label>本机磁盘监控路径</label>
           <input class="f-input" value="${escapeHtml(localDiskPath || '~')}" placeholder="~, /, /data" oninput="localDiskPath=this.value; markDirty(true);">
         </div>
+        <div class="field">
+          <label>本机局域网内网 IP（选填）</label>
+          <input class="f-input" value="${escapeHtml(agentConfig.local_agent?.lan_ip || '')}" placeholder="例如：192.168.1.10" oninput="agentConfig.local_agent.lan_ip=this.value.trim(); markDirty(true);">
+        </div>
+        <div class="field">
+          <label>本机 Tailscale IP（选填，留空自动识别）</label>
+          <input class="f-input" value="${escapeHtml(agentConfig.local_agent?.tailscale_ip || '')}" placeholder="${escapeHtml(((lastData?.hosts || []).find(h => h.is_local)?.auto_tailscale_ip) ? '已自动识别：' + (lastData.hosts.find(h => h.is_local).auto_tailscale_ip) : '例如：100.88.1.1')}" oninput="agentConfig.local_agent.tailscale_ip=this.value.trim(); markDirty(true);">
+        </div>
         <div class="field full">
           <label>默认启用指标（用于本机及新增服务器）</label>
           <div style="display:flex;gap:18px;flex-wrap:wrap;padding-top:4px">
@@ -4265,6 +4290,13 @@ function toggleCollapse(alias) {
 function copySshCmd(alias) {
   copyTextSafe('ssh ' + alias).then(ok => {
     if (ok) showToast(`已复制命令：ssh ${alias}`);
+  });
+}
+
+function copyAddressValue(val, label) {
+  if (!val) return;
+  copyTextSafe(val).then(ok => {
+    if (ok) showToast(`已复制${label || '地址'}：${val}`);
   });
 }
 
@@ -4839,7 +4871,7 @@ function _matchesDashboardFilters(host) {
 
   if (hostSearchQuery) {
     const users = (host.gpus || []).flatMap(g => (g.processes || []).map(p => p.user || ''));
-    const hay = [host.alias, host.hostname, host.user, host.zone, host.lan_ip, ...users].join(' ').toLowerCase();
+    const hay = [host.alias, host.hostname, host.user, host.zone, host.lan_ip, host.tailscale_ip, ...users].join(' ').toLowerCase();
     if (!hay.includes(hostSearchQuery)) return false;
   }
   return true;
@@ -4934,6 +4966,16 @@ function renderHosts(hosts) {
     const aliasJs = host.alias.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const zoneTag = host.zone ? `<span class="meta-tag">${escapeHtml(host.zone)}</span>` : '';
     const ephTag = formatEphemeralTag(host);
+    const showLanSub = host.lan_ip && host.lan_ip !== host.hostname;
+    const showTsSub = host.tailscale_ip && (isLocal || host.tailscale_ip !== host.hostname);
+    const tsJs = String(host.tailscale_ip || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const lanJs = String(host.lan_ip || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const lanPart = showLanSub
+      ? ` · <span style="cursor:pointer" data-tip="点击复制局域网 IP: ${escapeHtml(host.lan_ip)}" onclick="copyAddressValue('${lanJs}', '局域网 IP')">内网 ${escapeHtml(host.lan_ip)}</span>`
+      : '';
+    const tsPart = showTsSub
+      ? ` · <span style="cursor:pointer;color:var(--local-text)" data-tip="点击复制 Tailscale 地址: ${escapeHtml(host.tailscale_ip)}" onclick="copyAddressValue('${tsJs}', 'Tailscale 地址')">TS ${escapeHtml(host.tailscale_ip)}</span>`
+      : '';
 
     // Notice: .host-header has NO onclick! Only the explicit .collapse-btn triggers toggleCollapse.
     return `
@@ -4946,7 +4988,7 @@ function renderHosts(hosts) {
                 <span class="host-name">${escapeHtml(host.alias)}</span>
                 ${zoneTag}${ephTag}
               </div>
-              <div class="host-info">${escapeHtml(host.user)}@${escapeHtml(host.hostname)}${host.port ? ':' + host.port : ''}${host.lan_ip ? ' · 内网 ' + escapeHtml(host.lan_ip) : ''}</div>
+              <div class="host-info">${escapeHtml(host.user)}@${escapeHtml(host.hostname)}${host.port ? ':' + host.port : ''}${lanPart}${tsPart}</div>
               ${collapsedInfo || fallbackCollapsedInfo}
             </div>
           </div>

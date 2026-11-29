@@ -165,7 +165,12 @@ disk_mount=$(echo "$disk_line" | awk '{print $6}')
 disk_pct=$(awk -v used="$disk_used" -v total="$disk_total" 'BEGIN{ if (total > 0) printf "%.1f", used/total*100; else printf "0.0" }')
 disk_mount_json=$(json_escape "$disk_mount")
 disk_path_json=$(json_escape "$disk_path")
-printf '{"cpu":{"usage_pct":%s,"cores":%s,"load1":%s,"load5":%s,"load15":%s},"memory":{"total_bytes":%s,"used_bytes":%s,"available_bytes":%s,"usage_pct":%s},"disk":{"mount":"%s","path":"%s","total_bytes":%s,"used_bytes":%s,"free_bytes":%s,"usage_pct":%s}}\n' "$cpu_pct" "$cores" "$load1" "$load5" "$load15" "$mem_total" "$mem_used" "$mem_avail" "$mem_pct" "$disk_mount_json" "$disk_path_json" "$disk_total" "$disk_used" "$disk_free" "$disk_pct"
+ts_ip=$(tailscale ip -4 2>/dev/null | head -n 1 | tr -d ' \r\n')
+if [ -z "$ts_ip" ] && command -v ip >/dev/null 2>&1; then
+  ts_ip=$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+fi
+ts_ip_json=$(json_escape "$ts_ip")
+printf '{"cpu":{"usage_pct":%s,"cores":%s,"load1":%s,"load5":%s,"load15":%s},"memory":{"total_bytes":%s,"used_bytes":%s,"available_bytes":%s,"usage_pct":%s},"disk":{"mount":"%s","path":"%s","total_bytes":%s,"used_bytes":%s,"free_bytes":%s,"usage_pct":%s},"tailscale_ip":"%s"}\n' "$cpu_pct" "$cores" "$load1" "$load5" "$load15" "$mem_total" "$mem_used" "$mem_avail" "$mem_pct" "$disk_mount_json" "$disk_path_json" "$disk_total" "$disk_used" "$disk_free" "$disk_pct" "$ts_ip_json"
 """
 
 CURRENT_USER = getpass.getuser()
@@ -321,6 +326,7 @@ def _normalize_host_config(host, default_disk_path=DEFAULT_DISK_PATH, default_me
         # Agent & topology metadata
         "zone": str(host.get("zone") or "").strip(),
         "lan_ip": str(host.get("lan_ip") or "").strip(),
+        "tailscale_ip": str(host.get("tailscale_ip") or "").strip(),
         "egress_mode": egress_mode,
         "egress_peer": str(host.get("egress_peer") or "").strip(),
         "egress_port": _clamp_port(host.get("egress_port"), DEFAULT_TUNNEL_PORT),
@@ -387,6 +393,7 @@ def _normalize_local_agent(cfg):
     return {
         "zone": str(src.get("zone") or "").strip(),
         "lan_ip": str(src.get("lan_ip") or "").strip(),
+        "tailscale_ip": str(src.get("tailscale_ip") or "").strip(),
         "egress_mode": raw_egress if raw_egress in _VALID_EGRESS_MODES else "direct",
         "egress_peer": str(src.get("egress_peer") or "").strip(),
         "egress_port": _clamp_port(src.get("egress_port"), DEFAULT_TUNNEL_PORT),
@@ -1057,6 +1064,8 @@ def _filter_system_metrics(system, metrics):
         filtered["memory"] = system["memory"]
     if metrics.get("disk") and "disk" in system:
         filtered["disk"] = system["disk"]
+    if system.get("tailscale_ip"):
+        filtered["tailscale_ip"] = system["tailscale_ip"]
     return filtered
 
 
@@ -1065,11 +1074,15 @@ def _parse_system_output(output):
         data = json.loads(output.strip() or "{}")
     except json.JSONDecodeError:
         return {}
-    return {
+    parsed = {
         key: data[key]
         for key in ("cpu", "memory", "disk")
         if isinstance(data.get(key), dict)
     }
+    ts_ip = data.get("tailscale_ip")
+    if isinstance(ts_ip, str) and ts_ip.strip():
+        parsed["tailscale_ip"] = ts_ip.strip()
+    return parsed
 
 
 def _query_remote_system(client, metrics, disk_path=DEFAULT_DISK_PATH):
@@ -1280,6 +1293,38 @@ def _read_local_disk(disk_path=DEFAULT_DISK_PATH):
     }
 
 
+_local_ts_cache = {"ip": "", "ts": 0.0}
+
+
+def _read_local_tailscale_ip():
+    """Auto-detect local Tailscale IPv4 address (cached for 60s)."""
+    now = time.time()
+    if now - _local_ts_cache["ts"] < 60.0:
+        return _local_ts_cache["ip"]
+    detected = ""
+    candidates = ["tailscale"]
+    if os.name == "nt":
+        win_ts = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Tailscale", "tailscale.exe")
+        if os.path.isfile(win_ts):
+            candidates.insert(0, win_ts)
+    for exe in candidates:
+        try:
+            out = subprocess.run(
+                [exe, "ip", "-4"],
+                capture_output=True, text=True, errors="replace", timeout=2,
+                creationflags=_WIN_NO_WINDOW,
+            ).stdout.strip()
+            first = out.splitlines()[0].strip() if out else ""
+            if first and re.match(r"^\d+\.\d+\.\d+\.\d+$", first):
+                detected = first
+                break
+        except Exception:
+            continue
+    _local_ts_cache["ip"] = detected
+    _local_ts_cache["ts"] = now
+    return detected
+
+
 def query_local_system(metrics, disk_path=DEFAULT_DISK_PATH):
     system = {}
     if metrics.get("cpu"):
@@ -1297,6 +1342,9 @@ def query_local_system(metrics, disk_path=DEFAULT_DISK_PATH):
             system["disk"] = _read_local_disk(disk_path)
         except Exception:
             pass
+    ts_ip = _read_local_tailscale_ip()
+    if ts_ip:
+        system["tailscale_ip"] = ts_ip
     return system
 
 
@@ -1909,13 +1957,38 @@ def _annotate_gpu_hang_status(host_result, hang_minutes=20.0, now_ts=None):
     return host_result
 
 
+def _is_tailscale_cgnat_ip(addr):
+    """Return True if addr is an IPv4 in Tailscale's 100.64.0.0/10 range."""
+    m = re.match(r"^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$", str(addr or "").strip())
+    if not m:
+        return False
+    o2, o3, o4 = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return 64 <= o2 <= 127 and 0 <= o3 <= 255 and 0 <= o4 <= 255
+
+
+def _resolve_effective_tailscale_ip(manual_ts, auto_ts, hostname=""):
+    m = str(manual_ts or "").strip()
+    if m:
+        return m
+    a = str(auto_ts or "").strip()
+    if a:
+        return a
+    h = str(hostname or "").strip()
+    if _is_tailscale_cgnat_ip(h):
+        return h
+    return ""
+
+
 def _enrich_host_result(result, host_cfg=None, local_agent_cfg=None):
     """Attach non-secret topology & agent display metadata onto a host result."""
     enriched = dict(result)
+    sys_ts = ((enriched.get("system") or {}).get("tailscale_ip") or enriched.get("auto_tailscale_ip") or "").strip()
+    enriched["auto_tailscale_ip"] = sys_ts
     if enriched.get("is_local"):
         la = _normalize_local_agent(local_agent_cfg)
         enriched["zone"] = la["zone"]
         enriched["lan_ip"] = la["lan_ip"]
+        enriched["tailscale_ip"] = _resolve_effective_tailscale_ip(la["tailscale_ip"], sys_ts)
         enriched["is_ephemeral"] = False
         enriched["expires_at"] = ""
         enriched["agent_enabled"] = la["agent_enabled"]
@@ -1924,6 +1997,9 @@ def _enrich_host_result(result, host_cfg=None, local_agent_cfg=None):
     elif host_cfg:
         enriched["zone"] = host_cfg.get("zone") or ""
         enriched["lan_ip"] = host_cfg.get("lan_ip") or ""
+        enriched["tailscale_ip"] = _resolve_effective_tailscale_ip(
+            host_cfg.get("tailscale_ip"), sys_ts, host_cfg.get("hostname") or enriched.get("hostname")
+        )
         enriched["is_ephemeral"] = bool(host_cfg.get("is_ephemeral", False))
         enriched["expires_at"] = host_cfg.get("expires_at") or ""
         enriched["agent_enabled"] = bool(host_cfg.get("agent_enabled", True))
@@ -2972,6 +3048,28 @@ def api_notify_send():
 from .ssh_mesh import probe_ssh_mesh, provision_ssh_trust
 
 
+def _inject_live_tailscale_ips(cfg):
+    """Enrich config payload copy with live auto-detected tailscale_ip from cache when unset."""
+    with cache_lock:
+        live_ts = {
+            h.get("alias"): (h.get("tailscale_ip") or h.get("auto_tailscale_ip") or "")
+            for h in cache["data"]
+            if h.get("alias")
+        }
+    out = dict(cfg)
+    out["hosts"] = [
+        dict(h, tailscale_ip=(h.get("tailscale_ip") or live_ts.get(h.get("alias")) or ""))
+        for h in (cfg.get("hosts") or [])
+    ]
+    agent_cfg = dict(cfg.get("agent_config") or {})
+    la = dict(agent_cfg.get("local_agent") or {})
+    if not la.get("tailscale_ip") and live_ts.get("localhost"):
+        la["tailscale_ip"] = live_ts["localhost"]
+    agent_cfg["local_agent"] = la
+    out["agent_config"] = agent_cfg
+    return out
+
+
 @app.route("/api/ssh-mesh/probe", methods=["POST"])
 def api_ssh_mesh_probe():
     body = request.get_json(silent=True) or {}
@@ -2979,7 +3077,7 @@ def api_ssh_mesh_probe():
     if scope not in ("master", "same_zone", "all"):
         scope = "master"
     source_filter = body.get("sources") if isinstance(body.get("sources"), list) else None
-    cfg = load_config_payload()
+    cfg = _inject_live_tailscale_ips(load_config_payload())
     data = probe_ssh_mesh(cfg, ssh_pool.exec_command, scope=scope, source_filter=source_filter)
     return jsonify(data)
 
@@ -2991,6 +3089,6 @@ def api_ssh_mesh_provision():
     if not isinstance(pairs, list) or not pairs:
         return jsonify({"ok": False, "error": "pairs list is required"}), 400
     sync_ssh_config = bool(body.get("sync_ssh_config", True))
-    cfg = load_config_payload()
+    cfg = _inject_live_tailscale_ips(load_config_payload())
     res = provision_ssh_trust(cfg, pairs, ssh_pool.exec_command, sync_ssh_config=sync_ssh_config)
     return jsonify(res), (200 if res.get("ok") else 400)

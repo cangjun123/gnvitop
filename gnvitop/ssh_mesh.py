@@ -13,6 +13,19 @@ _BEGIN_MARKER_FMT = "# BEGIN GNVITOP MANAGED: {alias}"
 _END_MARKER_FMT = "# END GNVITOP MANAGED: {alias}"
 
 
+def _is_rfc1918_ipv4(addr):
+    m = re.match(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$", str(addr or "").strip())
+    if not m:
+        return False
+    a, b = int(m.group(1)), int(m.group(2))
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+
+def _is_tailscale_ipv4(addr):
+    m = re.match(r"^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$", str(addr or "").strip())
+    return bool(m and 64 <= int(m.group(1)) <= 127)
+
+
 def resolve_target_for_source(source_host, target_host):
     """Determine best (connect_host, port, user, proxy_jump) from source_host to target_host."""
     src_zone = (source_host.get("zone") or "").strip()
@@ -23,10 +36,16 @@ def resolve_target_for_source(source_host, target_host):
         and not source_host.get("is_ephemeral")
         and not target_host.get("is_ephemeral")
     )
+    raw_hostname = (target_host.get("hostname") or target_host.get("alias") or "").strip()
+    target_ts = (target_host.get("tailscale_ip") or "").strip()
+    source_has_ts = bool((source_host.get("tailscale_ip") or "").strip() or _is_tailscale_ipv4(source_host.get("hostname")))
+
     if same_lan and (target_host.get("lan_ip") or "").strip():
         connect_host = target_host["lan_ip"].strip()
+    elif not same_lan and target_ts and (_is_rfc1918_ipv4(raw_hostname) or source_has_ts):
+        connect_host = target_ts
     else:
-        connect_host = (target_host.get("hostname") or target_host.get("alias") or "").strip()
+        connect_host = raw_hostname
     port = int(target_host.get("port") or 22)
     user = (target_host.get("user") or "").strip() or None
     proxy_jump = (target_host.get("proxy_jump") or "").strip() or None
@@ -108,6 +127,7 @@ def _build_Nodes(config_payload):
             "is_local": True,
             "zone": la.get("zone") or "",
             "lan_ip": la.get("lan_ip") or "",
+            "tailscale_ip": la.get("tailscale_ip") or "",
             "is_ephemeral": False,
         })
     for h in (payload.get("hosts") or []):
@@ -301,6 +321,8 @@ def probe_ssh_mesh(config_payload, ssh_exec, scope="master", source_filter=None)
         {
             "alias": n["alias"],
             "zone": n.get("zone") or "",
+            "lan_ip": n.get("lan_ip") or "",
+            "tailscale_ip": n.get("tailscale_ip") or "",
             "is_local": bool(n.get("is_local")),
             "is_master": n["alias"] == master_alias,
             "is_ephemeral": bool(n.get("is_ephemeral")),

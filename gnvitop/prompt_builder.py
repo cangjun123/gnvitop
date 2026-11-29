@@ -310,6 +310,7 @@ def build_agent_prompt(config_payload, live_hosts=None, preset_id=None, now_ts=N
             "disk_path": payload.get("local_disk_path") or "~",
             "zone": la.get("zone") or "",
             "lan_ip": la.get("lan_ip") or "",
+            "tailscale_ip": la.get("tailscale_ip") or "",
             "egress_mode": la.get("egress_mode") or "direct",
             "egress_peer": la.get("egress_peer") or "",
             "egress_port": la.get("egress_port") or 7890,
@@ -450,19 +451,34 @@ def build_agent_prompt(config_payload, live_hosts=None, preset_id=None, now_ts=N
             zone_name = (h.get("zone") or "").strip() or ("本机" if h.get("is_local") else "未分组")
             zone_and_type = zone_name + (" | 临时租用" if h.get("is_ephemeral") else "")
 
+            # Resolve Tailscale IP (manual -> live auto-detected -> 100.64/10 hostname inference)
+            ts_ip = (
+                h.get("tailscale_ip")
+                or ((live or {}).get("tailscale_ip"))
+                or ((live or {}).get("auto_tailscale_ip"))
+                or ((live or {}).get("system") or {}).get("tailscale_ip")
+                or ""
+            ).strip()
+            if not ts_ip:
+                m_ts = re.match(r"^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$", str(h.get("hostname") or "").strip())
+                if m_ts and 64 <= int(m_ts.group(1)) <= 127:
+                    ts_ip = str(h.get("hostname")).strip()
+
             # SSH line
             ssh_cmd = "" if h.get("is_local") else f"ssh {alias}"
             ssh_line = ""
             if opts["show_ssh"]:
+                details = []
+                if h.get("lan_ip"):
+                    details.append(f"局域网 IP：`{h['lan_ip']}`")
+                if ts_ip and ts_ip != h.get("lan_ip"):
+                    details.append(f"Tailscale IP：`{ts_ip}`")
+                if not h.get("is_local") and h.get("proxy_jump"):
+                    details.append(f"跳板机：`{h['proxy_jump']}`")
+                suffix = f"（{'；'.join(details)}）" if details else ""
                 if h.get("is_local"):
-                    ssh_line = "- **连接方式**：主控本机直接运行"
+                    ssh_line = f"- **连接方式**：主控本机直接运行{suffix}"
                 else:
-                    details = []
-                    if h.get("lan_ip"):
-                        details.append(f"局域网 IP：`{h['lan_ip']}`")
-                    if h.get("proxy_jump"):
-                        details.append(f"跳板机：`{h['proxy_jump']}`")
-                    suffix = f"（{'；'.join(details)}）" if details else ""
                     ssh_line = f"- **SSH 连接**：`{ssh_cmd}`{suffix}"
 
             # Ephemeral line
@@ -568,6 +584,7 @@ def build_agent_prompt(config_payload, live_hosts=None, preset_id=None, now_ts=N
                 "port": str(h.get("port") or 22),
                 "ssh_cmd": ssh_cmd,
                 "lan_ip": h.get("lan_ip") or "",
+                "tailscale_ip": ts_ip,
                 "zone": zone_name,
                 "zone_and_type": zone_and_type,
                 "gpu_spec": gpu_spec,

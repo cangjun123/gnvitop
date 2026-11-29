@@ -877,6 +877,48 @@ class Phase2PoolHangAndSshMeshTests(unittest.TestCase):
         self.assertIn("HostName 192.168.10.12", state["ssh_config"])
         self.assertEqual(prov["matrix_patch"]["srv-a1"]["srv-a2"]["status"], "alias_ok")
 
+    def test_tailscale_ip_auto_detection_cross_zone_mesh_and_prompt_vars(self):
+        # 1. Remote SYSTEM_CMD JSON carries auto-detected tailscale_ip
+        parsed_sys = server._parse_system_output(json.dumps({
+            "cpu": {"cores": 16, "usage_pct": 10.0},
+            "tailscale_ip": "100.88.10.11",
+        }))
+        self.assertEqual(parsed_sys["tailscale_ip"], "100.88.10.11")
+
+        # _enrich_host_result exposes auto_tailscale_ip and respects manual override
+        raw = {"alias": "srv-a1", "hostname": "192.168.10.11", "status": "ok", "system": parsed_sys, "gpus": []}
+        host_cfg = server._normalize_host_config({"alias": "srv-a1", "hostname": "192.168.10.11", "lan_ip": "192.168.10.11", "zone": "机房A"})
+        enriched_auto = server._enrich_host_result(raw, host_cfg)
+        self.assertEqual(enriched_auto["auto_tailscale_ip"], "100.88.10.11")
+        self.assertEqual(enriched_auto["tailscale_ip"], "100.88.10.11")
+
+        host_cfg_manual = dict(host_cfg, tailscale_ip="100.99.99.99")
+        enriched_manual = server._enrich_host_result(raw, host_cfg_manual)
+        self.assertEqual(enriched_manual["auto_tailscale_ip"], "100.88.10.11")
+        self.assertEqual(enriched_manual["tailscale_ip"], "100.99.99.99")
+
+        # 2. Cross-zone SSH mesh routes to tailscale_ip when hostname is a private LAN IP
+        srv_b1 = {"alias": "srv-b1", "hostname": "100.88.20.11", "zone": "机房B"}
+        srv_a1 = {"alias": "srv-a1", "hostname": "192.168.10.11", "lan_ip": "192.168.10.11", "tailscale_ip": "100.88.10.11", "zone": "机房A", "port": 22, "user": "alice"}
+        conn_host, _, _, _ = ssh_mesh.resolve_target_for_source(srv_b1, srv_a1)
+        self.assertEqual(conn_host, "100.88.10.11")
+
+        # 3. Prompt builder displays Tailscale IP and supports {{tailscale_ip}}
+        cfg = {
+            "monitor_local": False,
+            "hosts": [srv_a1],
+            "agent_config": {
+                "prompt_options": {
+                    "style": "custom",
+                    "doc_template": "{{hosts_section}}",
+                    "host_template": "{{alias}} | ts={{tailscale_ip}}\n{{ssh_line}}",
+                }
+            },
+        }
+        md = prompt_builder.build_agent_prompt(cfg)
+        self.assertIn("srv-a1 | ts=100.88.10.11", md)
+        self.assertIn("Tailscale IP：`100.88.10.11`", md)
+
 
 if __name__ == "__main__":
     unittest.main()
