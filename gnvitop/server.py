@@ -60,6 +60,7 @@ HISTORY_RANGES = {
     "1h": 60 * 60,
     "6h": 6 * 60 * 60,
     "24h": 24 * 60 * 60,
+    "3d": 3 * 24 * 60 * 60,
     "7d": HISTORY_RETENTION_SECONDS,
 }
 DEFAULT_METRICS = {
@@ -72,7 +73,8 @@ DEFAULT_METRICS = {
 # ── nvidia-smi queries ────────────────────────────────────────────────────────
 _GPU_QUERY = (
     "nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free,"
-    "utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>/dev/null"
+    "utilization.gpu,temperature.gpu,power.draw,power.limit,fan.speed "
+    "--format=csv,noheader,nounits 2>/dev/null"
 )
 _PROC_QUERY = (
     "nvidia-smi pmon -c 1 -s m 2>/dev/null | tail -n +3"
@@ -889,8 +891,15 @@ def _parse_combined_output(output):
     return gpu_part.strip(), proc_part.strip(), vendor
 
 
+def _nonneg_float(value, digits=1):
+    num = _as_float(value)
+    if num is None or num < 0:
+        return None
+    return round(num, digits)
+
+
 def _build_gpus(gpu_part):
-    """Parse GPU stats section into a list of GPU dicts."""
+    """Parse GPU stats section into a list of GPU dicts (supports 7-col and 10-col CSV)."""
     gpus = []
     for line in gpu_part.split("\n"):
         if not line.strip():
@@ -903,6 +912,9 @@ def _build_gpus(gpu_part):
             # nvidia-smi reports unsupported readings as "[N/A]"; keep the GPU
             # visible and mark the reading unknown (None) instead of failing.
             utilization = _as_float(parts[5])
+            power_draw = _nonneg_float(parts[7], 1) if len(parts) > 7 else None
+            power_limit = _nonneg_float(parts[8], 1) if len(parts) > 8 else None
+            fan_speed = _nonneg_float(parts[9], 1) if len(parts) > 9 else None
             gpus.append({
                 "index": int(parts[0]),
                 "name": parts[1],
@@ -912,6 +924,9 @@ def _build_gpus(gpu_part):
                 "memory_usage_pct": round(mem_used / mem_total * 100, 1) if mem_total > 0 else 0,
                 "gpu_utilization_pct": utilization,
                 "temperature_c": _as_float(parts[6]),
+                "power_draw_w": power_draw,
+                "power_limit_w": power_limit,
+                "fan_speed_pct": fan_speed,
                 "processes": [],
             })
     return gpus
@@ -924,25 +939,28 @@ def _build_mx_gpus(output):
       | 0       MetaX C500  Off | 0000:0e:00.0 | 0%  Native |
       | 36C  56W / 350W  P0     | 858/65536 MiB | Available  |
     """
-    import re
     gpus = []
     lines = output.split("\n")
     # Row 1: index, name, utilisation
     row1_re = re.compile(
         r"\|\s*(\d+)\s+([\w ]+?)\s+(?:Off|On)\s*\|[^|]+\|\s*(\d+)%"
     )
-    # Row 2: temperature, mem_used / mem_total MiB
+    # Row 2: temperature, optional power cell, mem_used / mem_total MiB
     row2_re = re.compile(
-        r"\|\s*(\d+(?:\.\d+)?)C\s+[^|]+\|\s*(\d+)/(\d+)\s+MiB"
+        r"\|\s*(\d+(?:\.\d+)?)C\s+([^|]*)\|\s*(\d+)/(\d+)\s+MiB"
     )
+    power_re = re.compile(r"(\d+(?:\.\d+)?)\s*W\s*/\s*(\d+(?:\.\d+)?)\s*W", re.IGNORECASE)
     i = 0
     while i < len(lines):
         m1 = row1_re.search(lines[i])
         if m1 and i + 1 < len(lines):
             m2 = row2_re.search(lines[i + 1])
             if m2:
-                mem_used = float(m2.group(2))
-                mem_total = float(m2.group(3))
+                mem_used = float(m2.group(3))
+                mem_total = float(m2.group(4))
+                pm = power_re.search(m2.group(2) or "")
+                power_draw = round(float(pm.group(1)), 1) if pm else None
+                power_limit = round(float(pm.group(2)), 1) if pm else None
                 gpus.append({
                     "index": int(m1.group(1)),
                     "name": m1.group(2).strip(),
@@ -952,6 +970,9 @@ def _build_mx_gpus(output):
                     "memory_usage_pct": round(mem_used / mem_total * 100, 1) if mem_total > 0 else 0,
                     "gpu_utilization_pct": float(m1.group(3)),
                     "temperature_c": float(m2.group(1)),
+                    "power_draw_w": power_draw,
+                    "power_limit_w": power_limit,
+                    "fan_speed_pct": None,
                     "processes": [],
                 })
                 i += 2
@@ -1022,6 +1043,9 @@ def _build_tpu_gpus(chip_count_output):
             "memory_usage_pct": -1,
             "gpu_utilization_pct": -1,
             "temperature_c": -1,
+            "power_draw_w": None,
+            "power_limit_w": None,
+            "fan_speed_pct": None,
             "processes": [],
         }
         for i in range(num_chips)
@@ -1204,7 +1228,7 @@ if os.name == "nt":
             gpu_out = subprocess.run(
                 ["nvidia-smi",
                  "--query-gpu=index,name,memory.total,memory.used,memory.free,"
-                 "utilization.gpu,temperature.gpu",
+                 "utilization.gpu,temperature.gpu,power.draw,power.limit,fan.speed",
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=30,
                 creationflags=_WIN_NO_WINDOW,
@@ -2021,20 +2045,77 @@ def _round_or_none(value, digits=1):
     return round(value, digits) if value is not None else None
 
 
+def _short_proc_label(command):
+    """Extract a concise script/program name (<=36 chars) for compact time-series hover snapshots."""
+    raw = str(command or "").strip()
+    if not raw:
+        return "proc"
+    tokens = raw.split()
+    exe = os.path.basename(tokens[0].replace("\\", "/"))
+    # If launched via python / torchrun / bash / accelerate, try to find the main .py / module target
+    if any(exe.startswith(p) for p in ("python", "torchrun", "bash", "sh", "accelerate", "deepspeed")):
+        for idx, tok in enumerate(tokens[1:], start=1):
+            if tok == "-m" and idx + 1 < len(tokens):
+                return f"{exe} -m {tokens[idx + 1]}"[:36]
+            if tok.startswith("-"):
+                continue
+            base = os.path.basename(tok.replace("\\", "/"))
+            if base.endswith((".py", ".sh")) or "/" in tok:
+                return base[:36]
+    return exe[:36]
+
+
 def _history_sample(host, timestamp):
     gpus = host.get("gpus") or []
     gpu_utils = []
+    gpu_utils_by_idx = {}
+    gpu_mem_used_by_idx = {}
+    gpu_mem_total_by_idx = {}
     gpu_temperatures = {}
+    gpu_power_by_idx = {}
+    gpu_power_limit_by_idx = {}
+    gpu_fan_by_idx = {}
+    gpu_users_by_idx = {}
+
     for gpu in gpus:
+        index = gpu.get("index")
+        key = str(index) if index is not None else None
         util = _as_float(gpu.get("gpu_utilization_pct"))
         if util is not None and util >= 0:
             gpu_utils.append(util)
         temperature = _as_float(gpu.get("temperature_c"))
-        index = gpu.get("index")
-        if index is not None:
-            gpu_temperatures[str(index)] = (
+        mem_used = _as_float(gpu.get("memory_used_mb"))
+        mem_total = _as_float(gpu.get("memory_total_mb"))
+        p_draw = _nonneg_float(gpu.get("power_draw_w"), 1)
+        p_limit = _nonneg_float(gpu.get("power_limit_w"), 1)
+        fan = _nonneg_float(gpu.get("fan_speed_pct"), 1)
+
+        if key is not None:
+            gpu_temperatures[key] = (
                 round(temperature, 1) if temperature is not None and temperature >= 0 else None
             )
+            gpu_utils_by_idx[key] = round(util, 1) if util is not None and util >= 0 else None
+            gpu_mem_used_by_idx[key] = round(mem_used, 1) if mem_used is not None and mem_used >= 0 else None
+            if mem_total is not None and mem_total > 0:
+                gpu_mem_total_by_idx[key] = round(mem_total, 1)
+            if p_draw is not None:
+                gpu_power_by_idx[key] = p_draw
+            if p_limit is not None:
+                gpu_power_limit_by_idx[key] = p_limit
+            if fan is not None:
+                gpu_fan_by_idx[key] = fan
+
+            procs = gpu.get("processes") or []
+            if procs:
+                gpu_users_by_idx[key] = [
+                    {
+                        "u": str(p.get("user") or "unknown")[:24],
+                        "m": round(float(p.get("gpu_memory_mb") or 0), 0),
+                        "c": _short_proc_label(p.get("command")),
+                    }
+                    for p in procs[:6]
+                ]
+
     mem_totals = [_as_float(g.get("memory_total_mb")) or 0 for g in gpus]
     mem_free = [_as_float(g.get("memory_free_mb")) for g in gpus]
     valid_mem_free = [v for v in mem_free if v is not None and v >= 0]
@@ -2044,7 +2125,8 @@ def _history_sample(host, timestamp):
     cpu = system.get("cpu") or {}
     memory = system.get("memory") or {}
     disk = system.get("disk") or {}
-    return {
+
+    sample = {
         "timestamp": round(timestamp, 3),
         "alias": host.get("alias"),
         "hostname": host.get("hostname"),
@@ -2053,12 +2135,63 @@ def _history_sample(host, timestamp):
         "gpu_count": len(gpus),
         "gpu_util_avg": round(sum(gpu_utils) / len(gpu_utils), 1) if gpu_utils else None,
         "gpu_temperatures_c": gpu_temperatures,
+        "gpu_utils_pct": gpu_utils_by_idx,
+        "gpu_mem_used_mb": gpu_mem_used_by_idx,
         "gpu_memory_free_mb": round(gpu_memory_free, 1) if gpu_memory_total and valid_mem_free else None,
         "gpu_memory_free_pct": round(gpu_memory_free / gpu_memory_total * 100, 1) if gpu_memory_total and valid_mem_free else None,
         "cpu_pct": _round_or_none(cpu.get("usage_pct")),
         "memory_pct": _round_or_none(memory.get("usage_pct")),
         "disk_pct": _round_or_none(disk.get("usage_pct")),
     }
+    if gpu_mem_total_by_idx:
+        sample["gpu_mem_total_mb"] = gpu_mem_total_by_idx
+    if gpu_power_by_idx:
+        sample["gpu_power_w"] = gpu_power_by_idx
+        sample["gpu_power_total_w"] = round(sum(gpu_power_by_idx.values()), 1)
+    if gpu_power_limit_by_idx:
+        sample["gpu_power_limit_w"] = gpu_power_limit_by_idx
+    if gpu_fan_by_idx:
+        sample["gpu_fan_pct"] = gpu_fan_by_idx
+    if gpu_users_by_idx:
+        sample["gpu_users"] = gpu_users_by_idx
+
+    load1 = _round_or_none(cpu.get("load1"), 2)
+    if load1 is not None:
+        sample["cpu_load1"] = load1
+    if memory.get("total_bytes"):
+        sample["memory_used_gb"] = round((memory.get("used_bytes") or 0) / (1024 ** 3), 1)
+        sample["memory_total_gb"] = round(memory["total_bytes"] / (1024 ** 3), 1)
+    if disk.get("total_bytes"):
+        sample["disk_free_gb"] = round((disk.get("free_bytes") or 0) / (1024 ** 3), 1)
+        sample["disk_total_gb"] = round(disk["total_bytes"] / (1024 ** 3), 1)
+    return sample
+
+
+def _extract_sessions_batch(results, now):
+    batch = []
+    for host in results:
+        alias = host.get("alias")
+        if not alias or host.get("status") != "ok":
+            continue
+        for gpu in (host.get("gpus") or []):
+            idx = gpu.get("index")
+            if idx is None:
+                continue
+            for proc in (gpu.get("processes") or []):
+                pid = proc.get("pid")
+                if not pid:
+                    continue
+                batch.append({
+                    "alias": alias,
+                    "gpu_index": int(idx),
+                    "pid": int(pid),
+                    "user": proc.get("user") or "unknown",
+                    "command": proc.get("command") or "",
+                    "timestamp": now,
+                    "mem_mb": float(proc.get("gpu_memory_mb") or 0.0),
+                    "elapsed_seconds": proc.get("elapsed_seconds"),
+                })
+    return batch
 
 
 def _get_history_store():
@@ -2070,7 +2203,7 @@ def _get_history_store():
 
 
 def record_history(results, timestamp=None):
-    """Append compact host samples to persistent history and retain seven days."""
+    """Append compact host samples & process sessions to persistent history (7-day retention)."""
     if not results:
         return
     now = time.time() if timestamp is None else timestamp
@@ -2081,13 +2214,43 @@ def record_history(results, timestamp=None):
     ]
     if not samples:
         return
-    _get_history_store().record(samples, now)
+    sessions_batch = _extract_sessions_batch(results, now)
+    _get_history_store().record(samples, now, sessions_batch=sessions_batch)
 
 
 def load_history(alias, range_key):
     seconds = HISTORY_RANGES.get(range_key, HISTORY_RANGES["1h"])
     cutoff = time.time() - seconds
     return _get_history_store().load(alias, cutoff, HISTORY_MAX_POINTS)
+
+
+def load_history_sessions(alias, range_key):
+    seconds = HISTORY_RANGES.get(range_key, HISTORY_RANGES["1h"])
+    cutoff = time.time() - seconds
+    return _get_history_store().load_sessions(alias, cutoff, max_sessions=400)
+
+
+def _history_host_meta(alias):
+    with cache_lock:
+        live = next((h for h in cache["data"] if h.get("alias") == alias), None)
+    if not live:
+        return {}
+    gpus_meta = {}
+    for g in (live.get("gpus") or []):
+        idx = g.get("index")
+        if idx is not None:
+            gpus_meta[str(idx)] = {
+                "name": g.get("name") or "",
+                "memory_total_mb": g.get("memory_total_mb"),
+                "power_limit_w": g.get("power_limit_w"),
+            }
+    return {
+        "hostname": live.get("hostname") or alias,
+        "user": live.get("user") or "",
+        "zone": live.get("zone") or "",
+        "status": live.get("status") or "",
+        "gpus": gpus_meta,
+    }
 
 
 def discover_gadi_nodes(hosts_by_alias):
@@ -2831,6 +2994,8 @@ def api_history():
         "range": range_key,
         "retention_seconds": HISTORY_RETENTION_SECONDS,
         "points": load_history(alias, range_key),
+        "sessions": load_history_sessions(alias, range_key),
+        "host_meta": _history_host_meta(alias),
     })
 
 

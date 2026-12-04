@@ -11,6 +11,7 @@ _HEADERS = [
     "timestamp", "host_alias", "hostname",
     "gpu_index", "gpu_name",
     "mem_total_mb", "mem_used_mb", "gpu_util_pct", "temp_c",
+    "power_draw_w", "power_limit_w", "fan_speed_pct",
     "pid", "user", "command", "gpu_mem_mb",
 ]
 _lock = threading.Lock()
@@ -42,6 +43,7 @@ def record_snapshot(hosts_data):
                 gpu["index"], gpu["name"],
                 gpu["memory_total_mb"], gpu["memory_used_mb"],
                 gpu["gpu_utilization_pct"], gpu["temperature_c"],
+                gpu.get("power_draw_w", ""), gpu.get("power_limit_w", ""), gpu.get("fan_speed_pct", ""),
             ]
             procs = gpu.get("processes", [])
             if procs:

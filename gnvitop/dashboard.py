@@ -588,7 +588,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   .gpu-stats {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
     gap: 8px;
     margin-top: 8px;
   }
@@ -1323,39 +1323,74 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   .hidden-file-input { display: none; }
 
-  /* ── History Modal (preserved) ── */
+  /* ── Machine History Analysis Center Modal ── */
   .history-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(2, 6, 23, 0.72);
+    background: rgba(2, 6, 23, 0.76);
     backdrop-filter: blur(10px);
     z-index: 4000;
     display: none;
     align-items: center;
     justify-content: center;
-    padding: 24px;
+    padding: 18px;
   }
   .history-overlay.open { display: flex; }
   .history-modal {
-    width: min(920px, 96vw);
-    max-height: 88vh;
-    overflow: auto;
+    width: min(1220px, 96vw);
+    max-height: 92vh;
+    display: flex;
+    flex-direction: column;
     background: var(--surface);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 18px;
     box-shadow: var(--shadow-popover);
-    padding: 20px;
+    overflow: hidden;
   }
   .history-head {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
     gap: 14px;
-    margin-bottom: 16px;
+    flex-wrap: wrap;
+    padding: 15px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-elevated);
   }
-  .history-title { font-size: 18px; font-weight: 800; color: var(--text-strong); }
-  .history-subtitle { color: var(--text-subtle); font-size: 12px; margin-top: 4px; }
+  .history-head-left { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
+  .history-title { font-size: 17px; font-weight: 800; color: var(--text-strong); }
+  .history-subtitle { color: var(--text-subtle); font-size: 12px; margin-top: 2px; }
+  .history-host-Select {
+    background: var(--surface-muted);
+    color: var(--text-strong);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 13px;
+    font-weight: 700;
+    outline: none;
+    cursor: pointer;
+  }
+  .history-head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .history-controls { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .history-range {
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    color: var(--text-muted);
+    border-radius: 999px;
+    padding: 5px 11px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    transition: all 0.14s;
+  }
+  .history-range:hover { color: var(--text-strong); border-color: var(--border-hover); }
+  .history-range.active {
+    color: #fff;
+    border-color: var(--accent);
+    background: var(--accent);
+  }
   .history-close {
     border: 1px solid var(--border);
     background: var(--surface-muted);
@@ -1367,53 +1402,197 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     font-size: 18px;
     line-height: 1;
   }
-  .history-controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-  .history-range {
+  .history-close:hover { color: var(--text-strong); border-color: var(--border-hover); }
+  .history-chart {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 20px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    position: relative;
+  }
+  .history-toolbar-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .history-gpu-pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .history-gpu-pill {
     border: 1px solid var(--border);
     background: var(--surface-muted);
     color: var(--text-muted);
-    border-radius: 999px;
-    padding: 6px 11px;
-    cursor: pointer;
+    border-radius: 8px;
+    padding: 4px 10px;
     font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 0.12s;
   }
-  .history-range.active {
-    color: var(--text-strong);
-    border-color: var(--border-hover);
-    background: var(--hover-soft);
+  .history-gpu-pill:hover { color: var(--text-strong); border-color: var(--border-hover); }
+  .history-gpu-pill.active {
+    background: var(--local-bg);
+    color: var(--local-text);
+    border-color: rgba(59, 130, 246, 0.55);
   }
-  .history-chart {
+  .history-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+  }
+  .history-kpi-card {
+    background: var(--surface-elevated);
     border: 1px solid var(--border);
-    background: var(--surface-muted);
-    border-radius: 14px;
-    padding: 12px;
-    min-height: 310px;
-    position: relative;
+    border-radius: 12px;
+    padding: 10px 13px;
   }
-  .history-chart svg { width: 100%; height: 280px; display: block; }
-  .history-hover { opacity: 0; pointer-events: none; transition: opacity 0.12s; }
-  .history-chart:hover .history-hover { opacity: 1; }
+  .history-kpi-label { font-size: 11px; color: var(--text-subtle); font-weight: 600; }
+  .history-kpi-val { font-size: 17px; font-weight: 800; color: var(--text-strong); margin-top: 3px; }
+  .history-kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+  .history-inspector {
+    position: sticky;
+    top: -16px;
+    z-index: 5;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 13px;
+    font-size: 12px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.14);
+  }
+  .history-panels-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .history-panel-card {
+    background: var(--surface-elevated);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 11px 13px 10px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+  }
+  .history-panel-card.span-full { grid-column: 1 / -1; }
+  .history-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    flex-wrap: wrap;
+  }
+  .history-panel-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-strong);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .history-panel-unit { font-size: 11px; color: var(--text-subtle); font-weight: 500; }
+  .history-panel-svg-wrap { position: relative; width: 100%; }
+  .history-panel-svg-wrap svg { width: 100%; height: 185px; display: block; }
+  .history-panel-card.compact-svg .history-panel-svg-wrap svg { height: 160px; }
+  .history-hover { opacity: 0; pointer-events: none; transition: opacity 0.08s; }
   .history-tooltip {
     position: absolute;
-    min-width: 170px;
+    min-width: 180px;
+    max-width: 320px;
     background: var(--surface);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-hover);
     color: var(--text);
-    border-radius: 12px;
-    padding: 9px 10px;
-    font-size: 12px;
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 11.5px;
     box-shadow: var(--shadow-popover);
     pointer-events: none;
     display: none;
-    z-index: 2;
+    z-index: 10;
   }
-  .history-tooltip-title { color: var(--text-strong); font-weight: 800; margin-bottom: 6px; }
-  .history-tooltip-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 3px; }
-  .history-tooltip-label { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); }
-  .history-legend { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; color: var(--text-muted); font-size: 12px; }
-  .history-legend-item { display: inline-flex; align-items: center; gap: 6px; }
-  .history-dot { width: 9px; height: 9px; border-radius: 999px; }
-  .history-empty { color: var(--text-muted); padding: 60px 16px; text-align: center; }
+  .history-tooltip-title { color: var(--text-strong); font-weight: 800; margin-bottom: 5px; font-size: 11.5px; }
+  .history-tooltip-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 2px; }
+  .history-tooltip-label { display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); }
+  .history-legend { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 7px; font-size: 11.5px; }
+  .history-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--surface-muted);
+    border: 1px solid transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+    transition: all 0.12s;
+  }
+  .history-legend-item:hover { border-color: var(--border-hover); color: var(--text-strong); }
+  .history-legend-item.muted-series { opacity: 0.38; text-decoration: line-through; }
+  .history-dot { width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0; }
+  .history-empty { color: var(--text-muted); padding: 54px 16px; text-align: center; font-size: 13px; }
+  .history-section-card {
+    background: var(--surface-elevated);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 13px 15px;
+  }
+  .history-user-chips { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 8px; }
+  .history-user-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+  }
+  .history-user-chip:hover, .history-user-chip.active { border-color: var(--accent); color: var(--local-text); }
+  .history-proc-table-wrap { max-height: 290px; overflow: auto; margin-top: 10px; border: 1px solid var(--border); border-radius: 10px; }
+  .history-proc-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .history-proc-table th, .history-proc-table td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: middle;
+  }
+  .history-proc-table th {
+    background: var(--surface-muted);
+    color: var(--text-subtle);
+    font-weight: 700;
+    font-size: 11px;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+  .history-cmd-cell {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--text);
+    max-width: 480px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  @media (max-width: 960px) {
+    .history-panels-grid { grid-template-columns: 1fr; }
+  }
 
   @media (max-width: 980px) {
     body { padding: 14px; }
@@ -1589,21 +1768,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <input class="hidden-file-input" id="config-import-file" type="file" accept="application/json,.json" onchange="importConfigFile(this.files[0]); this.value='';">
 <datalist id="zones-datalist"></datalist>
 
-<!-- ── History Modal ── -->
+<!-- ── Machine History Analysis Center Modal ── -->
 <div class="history-overlay" id="history-overlay" onmousedown="overlayMouseDown(event)" onclick="closeHistoryOnBackdrop(event)">
   <div class="history-modal" onclick="event.stopPropagation()">
     <div class="history-head">
-      <div>
-        <div class="history-title" id="history-title">历史</div>
-        <div class="history-subtitle" id="history-subtitle">采样数据保留 7 天。</div>
+      <div class="history-head-left">
+        <button class="btn-tiny" onclick="stepHistoryHost(-1)" title="上一台主机">&#9664;</button>
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="history-title" id="history-title">历史监控中心</span>
+            <select class="history-host-Select" id="history-host-select" onchange="if(this.value) openHistory(this.value)"></select>
+          </div>
+          <div class="history-subtitle" id="history-subtitle">采样数据保留 7 天。</div>
+        </div>
+        <button class="btn-tiny" onclick="stepHistoryHost(1)" title="下一台主机">&#9654;</button>
       </div>
-      <button class="history-close" onclick="closeHistory()" aria-label="关闭历史">&times;</button>
-    </div>
-    <div class="history-controls">
-      <button class="history-range active" data-range="1h" onclick="setHistoryRange('1h')">1 小时</button>
-      <button class="history-range" data-range="6h" onclick="setHistoryRange('6h')">6 小时</button>
-      <button class="history-range" data-range="24h" onclick="setHistoryRange('24h')">24 小时</button>
-      <button class="history-range" data-range="7d" onclick="setHistoryRange('7d')">7 天</button>
+      <div class="history-head-right">
+        <div class="history-controls">
+          <button class="history-range active" data-range="1h" onclick="setHistoryRange('1h')">1 小时</button>
+          <button class="history-range" data-range="6h" onclick="setHistoryRange('6h')">6 小时</button>
+          <button class="history-range" data-range="24h" onclick="setHistoryRange('24h')">24 小时</button>
+          <button class="history-range" data-range="3d" onclick="setHistoryRange('3d')">3 天</button>
+          <button class="history-range" data-range="7d" onclick="setHistoryRange('7d')">7 天</button>
+          <button class="btn-tiny" onclick="if(historyHost) loadHistory(historyHost)" title="刷新历史数据">&#8635; 刷新</button>
+        </div>
+        <button class="history-close" onclick="closeHistory()" aria-label="关闭历史">&times;</button>
+      </div>
     </div>
     <div class="history-chart" id="history-chart">
       <div class="history-empty">请选择一台主机查看历史。</div>
@@ -4408,34 +4598,112 @@ function historyButtonIcon() {
 function closeHistory() {
   if (historyRequest) historyRequest.abort();
   historyRequest = null;
+  _historyInteractiveState = null;
   const overlay = document.getElementById('history-overlay');
   if (overlay) overlay.classList.remove('open');
 }
 
+var historyDataCache = null;
+var historyGpuFilter = 'all';
+var historyHiddenSeries = new Set();
+var historyProcQuery = '';
+var _historyInteractiveState = null;
+
 function closeHistoryOnBackdrop(event) {
-  if (_overlayMouseDown && event.target.id === 'history-overlay') closeHistory();
-  _overlayMouseDown = false;
+  if (typeof _overlayMouseDown !== 'undefined' && _overlayMouseDown && event.target.id === 'history-overlay') closeHistory();
+  if (typeof _overlayMouseDown !== 'undefined') _overlayMouseDown = false;
+}
+
+function _historyAvailableHosts() {
+  const seen = new Set();
+  const list = [];
+  if (typeof lastData !== 'undefined' && lastData && Array.isArray(lastData.hosts)) {
+    lastData.hosts.forEach(h => {
+      if (h && h.alias && !seen.has(h.alias)) {
+        seen.add(h.alias);
+        list.push(h.alias);
+      }
+    });
+  }
+  if (typeof serverConfigs !== 'undefined' && Array.isArray(serverConfigs)) {
+    serverConfigs.forEach(h => {
+      if (h && h.alias && h.enabled !== false && !seen.has(h.alias)) {
+        seen.add(h.alias);
+        list.push(h.alias);
+      }
+    });
+  }
+  if (historyHost && !seen.has(historyHost)) list.unshift(historyHost);
+  return list;
+}
+
+function _syncHistoryHostSelect() {
+  const sel = document.getElementById('history-host-select');
+  if (!sel) return;
+  const hosts = _historyAvailableHosts();
+  sel.innerHTML = hosts.map(a => `<option value="${escapeHtml(a)}" ${a === historyHost ? 'selected' : ''}>${escapeHtml(a)}</option>`).join('');
+}
+
+function stepHistoryHost(delta) {
+  const hosts = _historyAvailableHosts();
+  if (hosts.length <= 1) return;
+  const cur = Math.max(0, hosts.indexOf(historyHost));
+  const next = (cur + delta + hosts.length) % hosts.length;
+  openHistory(hosts[next]);
 }
 
 function setHistoryRange(range) {
-  historyRange = ['1h', '6h', '24h', '7d'].includes(range) ? range : '1h';
-  document.querySelectorAll('.history-range').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.range === historyRange);
-  });
+  historyRange = ['1h', '6h', '24h', '3d', '7d'].includes(range) ? range : '1h';
+  if (document.querySelectorAll) {
+    document.querySelectorAll('.history-range').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.range === historyRange);
+    });
+  }
   if (historyHost) loadHistory(historyHost);
 }
 
+function setHistoryGpuFilter(val) {
+  historyGpuFilter = val || 'all';
+  if (historyDataCache) renderHistory(historyDataCache);
+}
+
+function toggleHistorySeries(key) {
+  if (historyHiddenSeries.has(key)) historyHiddenSeries.delete(key);
+  else historyHiddenSeries.add(key);
+  if (historyDataCache) renderHistory(historyDataCache);
+}
+
+function setHistoryProcQuery(val, rerenderFull = false) {
+  historyProcQuery = String(val || '');
+  if (rerenderFull && historyDataCache) {
+    renderHistory(historyDataCache);
+    return;
+  }
+  const wrap = document.getElementById('history-proc-tbody');
+  const countEl = document.getElementById('history-proc-count');
+  if (wrap && historyDataCache) {
+    const {rowsHtml, matchedCount} = _buildHistoryProcRows(historyDataCache.sessions || [], historyDataCache._maxT || (Date.now() / 1000));
+    wrap.innerHTML = rowsHtml;
+    if (countEl) countEl.textContent = `共 ${matchedCount} 条进程记录`;
+  }
+}
+
 function openHistory(alias) {
+  if (historyHost !== alias) {
+    historyGpuFilter = 'all';
+    historyProcQuery = '';
+  }
   historyHost = alias;
   const overlay = document.getElementById('history-overlay');
   const title = document.getElementById('history-title');
   const subtitle = document.getElementById('history-subtitle');
   const chart = document.getElementById('history-chart');
-  const host = lastData && lastData.hosts ? lastData.hosts.find(h => h.alias === alias) : null;
-  if (title) title.textContent = alias + ' 历史';
-  if (subtitle) subtitle.textContent = host ? `${host.user}@${host.hostname || alias}` : '采样数据保留 7 天。';
+  const host = (typeof lastData !== 'undefined' && lastData && lastData.hosts) ? lastData.hosts.find(h => h.alias === alias) : null;
+  if (title) title.textContent = '历史监控中心';
+  if (subtitle) subtitle.textContent = host ? `${host.user}@${host.hostname || alias}${host.zone ? ' · ' + host.zone : ''} · 保留 7 天` : '采样数据保留 7 天。';
+  _syncHistoryHostSelect();
   if (chart) chart.innerHTML = '<div class="history-empty">正在加载历史…</div>';
-  if (overlay) overlay.classList.add('open');
+  if (overlay && overlay.classList && overlay.classList.add) overlay.classList.add('open');
   setHistoryRange(historyRange);
 }
 
@@ -4451,6 +4719,7 @@ async function loadHistory(alias) {
     const data = await resp.json();
     if (historyRequest !== controller) return;
     if (!resp.ok) throw new Error(data.error || '历史请求失败');
+    historyDataCache = data;
     renderHistory(data);
   } catch (e) {
     if (e.name === 'AbortError' || historyRequest !== controller) return;
@@ -4462,49 +4731,10 @@ async function loadHistory(alias) {
 
 function formatHistoryTime(ts) {
   const d = new Date(ts * 1000);
-  if (historyRange === '7d' || historyRange === '24h') {
-    return d.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit'});
+  if (historyRange === '7d' || historyRange === '3d' || historyRange === '24h') {
+    return d.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
   }
   return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-}
-
-function historyValue(point, key) {
-  const isGpuTemperature = key.startsWith('gpu_temp:');
-  const value = isGpuTemperature ? (point.gpu_temperatures_c || {})[key.slice(9)] : point[key];
-  if (value === null || value === undefined || value === '') return NaN;
-  const number = Number(value);
-  return isGpuTemperature && number < 0 ? NaN : number;
-}
-
-function historySeries(points) {
-  const defs = [
-    {key: 'gpu_util_avg', label: 'GPU 利用率', color: '#60a5fa', unit: '%'},
-    {key: 'gpu_memory_free_pct', label: 'GPU 空闲', color: '#22c55e', unit: '%'},
-    {key: 'cpu_pct', label: 'CPU', color: '#f59e0b', unit: '%'},
-    {key: 'memory_pct', label: '内存', color: '#a78bfa', unit: '%'},
-    {key: 'disk_pct', label: '硬盘', color: '#f87171', unit: '%'},
-  ];
-  const indices = new Set();
-  points.forEach(point => {
-    Object.keys(point.gpu_temperatures_c || {}).forEach(index => {
-      if (/^(0|[1-9]\d*)$/.test(index) && Number.isSafeInteger(Number(index))) indices.add(index);
-    });
-  });
-  const temperatureDefs = Array.from(indices).sort((a, b) => Number(a) - Number(b)).map(index => ({
-    key: `gpu_temp:${index}`,
-    label: `GPU ${index} 温度`,
-    color: `hsl(${(190 + Number(index) * 137.508) % 360}, 80%, 65%)`,
-    unit: '°C',
-  }));
-  if (temperatureDefs.length) {
-    defs.push(...temperatureDefs);
-  } else {
-    defs.push(
-      {key: 'gpu_temp_avg_c', label: 'GPU 平均温度（旧记录）', color: '#22d3ee', unit: '°C'},
-      {key: 'gpu_temp_max_c', label: 'GPU 最高温度（旧记录）', color: '#fb923c', unit: '°C'},
-    );
-  }
-  return defs.filter(def => points.some(p => Number.isFinite(historyValue(p, def.key))));
 }
 
 function formatHistoryTooltipTime(ts) {
@@ -4517,177 +4747,840 @@ function formatHistoryTooltipTime(ts) {
   });
 }
 
-function updateHistoryHover(event, hoverData) {
-  const svg = document.getElementById('history-svg');
-  const tooltip = document.getElementById('history-tooltip');
-  if (!svg || !tooltip || !hoverData || !hoverData.points.length) return;
+function _historyDurationStr(secs) {
+  const s = Math.max(0, Math.floor(secs || 0));
+  if (s >= 86400) return `${Math.floor(s / 86400)}d${Math.floor((s % 86400) / 3600)}h`;
+  if (s >= 3600) return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
+  if (s >= 60) return `${Math.floor(s / 60)}m`;
+  return `${s}s`;
+}
+
+function historyGpuColor(index) {
+  return `hsl(${((190 + Number(index) * 137.508) % 360).toFixed(1)}, 80%, 63%)`;
+}
+
+function historyUserColor(user) {
+  const str = String(user || 'unknown');
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) hash = ((hash << 5) - hash + str.charCodeAt(i)) | 0;
+  const hue = ((hash % 360) + 360) % 360;
+  return `hsl(${hue}, 72%, 58%)`;
+}
+
+function _isValidGpuIdxKey(k) {
+  return /^(0|[1-9]\d*)$/.test(k) && Number.isSafeInteger(Number(k));
+}
+
+function historyDiscoverGpuIndices(points, sessions, hostMeta) {
+  const indices = new Set();
+  const mapFields = ['gpu_utils_pct', 'gpu_mem_used_mb', 'gpu_temperatures_c', 'gpu_power_w', 'gpu_fan_pct', 'gpu_users'];
+  (points || []).forEach(p => {
+    mapFields.forEach(f => {
+      const obj = p && p[f];
+      if (obj && typeof obj === 'object') {
+        Object.keys(obj).forEach(k => { if (_isValidGpuIdxKey(k)) indices.add(String(k)); });
+      }
+    });
+  });
+  (sessions || []).forEach(s => {
+    if (s && s.gpu_index !== undefined && _isValidGpuIdxKey(String(s.gpu_index))) {
+      indices.add(String(s.gpu_index));
+    }
+  });
+  if (hostMeta && hostMeta.gpus && typeof hostMeta.gpus === 'object') {
+    Object.keys(hostMeta.gpus).forEach(k => { if (_isValidGpuIdxKey(k)) indices.add(String(k)); });
+  }
+  return Array.from(indices).sort((a, b) => Number(a) - Number(b));
+}
+
+function historyValue(point, key) {
+  if (!point) return NaN;
+  let raw;
+  let disallowNegative = false;
+  if (key.startsWith('gpu_temp:')) {
+    raw = (point.gpu_temperatures_c || {})[key.slice(9)];
+    disallowNegative = true;
+  } else if (key.startsWith('gpu_util:')) {
+    raw = (point.gpu_utils_pct || {})[key.slice(9)];
+    disallowNegative = true;
+  } else if (key.startsWith('gpu_mem_gb:')) {
+    const mb = (point.gpu_mem_used_mb || {})[key.slice(11)];
+    if (mb === null || mb === undefined || mb === '') return NaN;
+    const n = Number(mb);
+    return (!Number.isFinite(n) || n < 0) ? NaN : (n / 1024);
+  } else if (key.startsWith('gpu_power:')) {
+    raw = (point.gpu_power_w || {})[key.slice(10)];
+    disallowNegative = true;
+  } else if (key.startsWith('gpu_fan:')) {
+    raw = (point.gpu_fan_pct || {})[key.slice(8)];
+    disallowNegative = true;
+  } else {
+    raw = point[key];
+  }
+  if (raw === null || raw === undefined || raw === '') return NaN;
+  const number = Number(raw);
+  if (!Number.isFinite(number)) return NaN;
+  return (disallowNegative && number < 0) ? NaN : number;
+}
+
+function historyPanels(points, gpuFilter = 'all', hostMeta = null) {
+  const allIndices = historyDiscoverGpuIndices(points, [], hostMeta);
+  const targetIndices = (gpuFilter && gpuFilter !== 'all' && allIndices.includes(String(gpuFilter)))
+    ? [String(gpuFilter)]
+    : allIndices;
+
+  const hasAnyValid = defs => defs.filter(def => points.some(p => Number.isFinite(historyValue(p, def.key))));
+  const panels = [];
+
+  // 1. GPU Utilization (%)
+  let utilDefs = hasAnyValid(targetIndices.map(idx => ({
+    key: `gpu_util:${idx}`,
+    label: `GPU ${idx} 利用率`,
+    shortLabel: `GPU ${idx}`,
+    color: historyGpuColor(idx),
+    unit: '%',
+  })));
+  if (utilDefs.length) {
+    if (gpuFilter === 'all' && utilDefs.length > 1 && points.some(p => Number.isFinite(historyValue(p, 'gpu_util_avg')))) {
+      utilDefs.push({key: 'gpu_util_avg', label: '整机平均利用率', shortLabel: '整机均值', color: '#94a3b8', unit: '%', dashed: true});
+    }
+  } else if (gpuFilter === 'all') {
+    utilDefs = hasAnyValid([{key: 'gpu_util_avg', label: 'GPU 利用率', shortLabel: 'GPU 平均', color: '#60a5fa', unit: '%'}]);
+  }
+  if (utilDefs.length) {
+    panels.push({id: 'gpu_util', title: 'GPU 算力利用率', unit: '%', yMin: 0, yMax: 100, decimals: 1, series: utilDefs});
+  }
+
+  // 2. GPU Memory Usage (GB, or legacy free %)
+  const memDefs = hasAnyValid(targetIndices.map(idx => ({
+    key: `gpu_mem_gb:${idx}`,
+    label: `GPU ${idx} 显存`,
+    shortLabel: `GPU ${idx}`,
+    color: historyGpuColor(idx),
+    unit: ' GB',
+  })));
+  if (memDefs.length) {
+    let maxCapGb = 0;
+    targetIndices.forEach(idx => {
+      const metaMb = hostMeta && hostMeta.gpus && hostMeta.gpus[idx] && hostMeta.gpus[idx].memory_total_mb;
+      if (metaMb > 0) maxCapGb = Math.max(maxCapGb, metaMb / 1024);
+    });
+    points.forEach(p => {
+      targetIndices.forEach(idx => {
+        const totMb = (p.gpu_mem_total_mb || {})[idx];
+        if (totMb > 0) maxCapGb = Math.max(maxCapGb, totMb / 1024);
+        const usedGb = historyValue(p, `gpu_mem_gb:${idx}`);
+        if (Number.isFinite(usedGb)) maxCapGb = Math.max(maxCapGb, usedGb);
+      });
+    });
+    const niceMaxGb = maxCapGb > 0 ? Math.max(4, Math.ceil(maxCapGb / 4) * 4) : 24;
+    panels.push({id: 'gpu_mem', title: 'GPU 已用显存', unit: 'GB', yMin: 0, yMax: niceMaxGb, decimals: 1, series: memDefs});
+  } else if (gpuFilter === 'all') {
+    const legacyMem = hasAnyValid([{key: 'gpu_memory_free_pct', label: 'GPU 空闲显存（旧记录）', shortLabel: 'GPU 空闲', color: '#22c55e', unit: '%'}]);
+    if (legacyMem.length) {
+      panels.push({id: 'gpu_mem', title: 'GPU 空闲显存', unit: '%', yMin: 0, yMax: 100, decimals: 1, series: legacyMem});
+    }
+  }
+
+  // 3. GPU Temperature (°C)
+  const perGpuTempAll = hasAnyValid(allIndices.map(idx => ({
+    key: `gpu_temp:${idx}`,
+    label: `GPU ${idx} 温度`,
+    shortLabel: `GPU ${idx}`,
+    color: historyGpuColor(idx),
+    unit: '°C',
+  })));
+  let tempDefs = perGpuTempAll.filter(d => gpuFilter === 'all' || d.key === `gpu_temp:${gpuFilter}`);
+  if (!perGpuTempAll.length && gpuFilter === 'all') {
+    tempDefs = hasAnyValid([
+      {key: 'gpu_temp_avg_c', label: 'GPU 平均温度（旧记录）', shortLabel: '平均温度（旧记录）', color: '#22d3ee', unit: '°C'},
+      {key: 'gpu_temp_max_c', label: 'GPU 最高温度（旧记录）', shortLabel: '最高温度（旧记录）', color: '#fb923c', unit: '°C'},
+    ]);
+  }
+  if (tempDefs.length) {
+    let tempMax = 100;
+    points.forEach(p => {
+      tempDefs.forEach(def => {
+        const v = historyValue(p, def.key);
+        if (Number.isFinite(v)) tempMax = Math.max(tempMax, Math.ceil(v / 20) * 20);
+      });
+    });
+    panels.push({
+      id: 'gpu_temp',
+      title: 'GPU 温度',
+      unit: '°C',
+      yMin: 0,
+      yMax: tempMax,
+      decimals: 1,
+      refLine: {value: 85, label: '85°C 警戒', color: 'rgba(248, 113, 113, 0.55)'},
+      series: tempDefs,
+    });
+  }
+
+  // 4. GPU Power Draw (W)
+  const powerDefs = hasAnyValid(targetIndices.map(idx => ({
+    key: `gpu_power:${idx}`,
+    label: `GPU ${idx} 功率`,
+    shortLabel: `GPU ${idx}`,
+    color: historyGpuColor(idx),
+    unit: ' W',
+  })));
+  if (powerDefs.length) {
+    let maxPowerW = 100;
+    let cardLimitW = null;
+    targetIndices.forEach(idx => {
+      const lim = hostMeta && hostMeta.gpus && hostMeta.gpus[idx] && hostMeta.gpus[idx].power_limit_w;
+      if (lim > 0) {
+        maxPowerW = Math.max(maxPowerW, lim);
+        cardLimitW = cardLimitW === null ? lim : (cardLimitW === lim ? lim : undefined);
+      }
+    });
+    points.forEach(p => {
+      targetIndices.forEach(idx => {
+        const lim = (p.gpu_power_limit_w || {})[idx];
+        if (lim > 0) {
+          maxPowerW = Math.max(maxPowerW, lim);
+          if (cardLimitW === null) cardLimitW = lim;
+        }
+        const pw = historyValue(p, `gpu_power:${idx}`);
+        if (Number.isFinite(pw)) maxPowerW = Math.max(maxPowerW, pw);
+      });
+    });
+    const nicePowerMax = Math.max(100, Math.ceil(maxPowerW / 50) * 50);
+    panels.push({
+      id: 'gpu_power',
+      title: 'GPU 实时功率',
+      unit: 'W',
+      yMin: 0,
+      yMax: nicePowerMax,
+      decimals: 0,
+      refLine: (typeof cardLimitW === 'number' && cardLimitW > 0)
+        ? {value: cardLimitW, label: `功耗上限 ${Math.round(cardLimitW)}W`, color: 'rgba(250, 204, 21, 0.45)'}
+        : null,
+      series: powerDefs,
+    });
+  }
+
+  // 5. GPU Fan Speed (%) — shown automatically only when fan sensors exist
+  const fanDefs = hasAnyValid(targetIndices.map(idx => ({
+    key: `gpu_fan:${idx}`,
+    label: `GPU ${idx} 风扇`,
+    shortLabel: `GPU ${idx}`,
+    color: historyGpuColor(idx),
+    unit: '%',
+  })));
+  if (fanDefs.length) {
+    panels.push({id: 'gpu_fan', title: 'GPU 风扇转速', unit: '%', yMin: 0, yMax: 100, decimals: 0, compact: true, series: fanDefs});
+  }
+
+  // 6. Host System Resources (CPU / Memory / Disk %)
+  const sysDefs = hasAnyValid([
+    {key: 'cpu_pct', label: 'CPU', shortLabel: 'CPU', color: '#f59e0b', unit: '%'},
+    {key: 'memory_pct', label: '内存', shortLabel: '内存', color: '#a78bfa', unit: '%'},
+    {key: 'disk_pct', label: '硬盘', shortLabel: '硬盘', color: '#f87171', unit: '%'},
+  ]);
+  if (sysDefs.length) {
+    panels.push({id: 'system', title: '主机系统资源 (CPU / 内存 / 监控盘)', unit: '%', yMin: 0, yMax: 100, decimals: 1, compact: true, series: sysDefs});
+  }
+
+  return panels;
+}
+
+function historySeries(points) {
+  const seen = new Set();
+  const flat = [];
+  historyPanels(points, 'all', null).forEach(panel => {
+    panel.series.forEach(def => {
+      if (!seen.has(def.key)) {
+        seen.add(def.key);
+        flat.push(def);
+      }
+    });
+  });
+  return flat;
+}
+
+function _computeUserGpuHours(sessions, windowStart, windowEnd, gpuFilter) {
+  // Group intervals by (user, gpu_index) and merge overlapping ranges to avoid double-counting multi-process workers
+  const byUserGpu = new Map();
+  (sessions || []).forEach(s => {
+    if (!s || (gpuFilter !== 'all' && String(s.gpu_index) !== String(gpuFilter))) return;
+    const a = Math.max(windowStart, Number(s.first_seen) || 0);
+    const b = Math.min(windowEnd, Math.max(a, Number(s.last_seen) || a));
+    if (b <= a) return;
+    const u = s.user || 'unknown';
+    const k = `${u}||${s.gpu_index}`;
+    if (!byUserGpu.has(k)) byUserGpu.set(k, {user: u, intervals: []});
+    byUserGpu.get(k).intervals.push([a, b]);
+  });
+
+  const secondsByUser = new Map();
+  byUserGpu.forEach(({user, intervals}) => {
+    intervals.sort((x, y) => x[0] - y[0]);
+    let total = 0;
+    let curStart = intervals[0][0], curEnd = intervals[0][1];
+    for (let i = 1; i < intervals.length; i++) {
+      const [s, e] = intervals[i];
+      if (s <= curEnd + 60) {
+        curEnd = Math.max(curEnd, e);
+      } else {
+        total += Math.max(30, curEnd - curStart);
+        curStart = s;
+        curEnd = e;
+      }
+    }
+    total += Math.max(30, curEnd - curStart);
+    secondsByUser.set(user, (secondsByUser.get(user) || 0) + total);
+  });
+
+  return Array.from(secondsByUser.entries())
+    .map(([user, secs]) => ({user, hours: secs / 3600}))
+    .sort((a, b) => b.hours - a.hours);
+}
+
+function _buildHistoryProcRows(sessions, refMaxTs) {
+  const q = (historyProcQuery || '').trim().toLowerCase();
+  const filtered = (sessions || []).filter(s => {
+    if (historyGpuFilter !== 'all' && String(s.gpu_index) !== String(historyGpuFilter)) return false;
+    if (!q) return true;
+    return [s.user, s.command, String(s.pid), 'gpu ' + s.gpu_index, 'gpu' + s.gpu_index]
+      .some(v => String(v || '').toLowerCase().includes(q));
+  });
+  if (!filtered.length) {
+    return {
+      matchedCount: 0,
+      rowsHtml: `<tr><td colspan="5" style="text-align:center;color:var(--text-subtle);padding:24px 12px">${
+        (sessions && sessions.length) ? '没有符合筛选条件的历史进程' : '该时间窗口内暂无记录到的 GPU 用户进程（新采集到的运行进程将自动归档显示）'
+      }</td></tr>`,
+    };
+  }
+  const rowsHtml = filtered.slice(0, 200).map(s => {
+    const isActive = (refMaxTs - Number(s.last_seen || 0)) <= 95;
+    const dur = Math.max(1, (Number(s.last_seen) || 0) - (Number(s.first_seen) || 0));
+    const startStr = formatHistoryTime(s.first_seen);
+    const endStr = isActive ? '运行中' : formatHistoryTime(s.last_seen);
+    const statusDot = isActive
+      ? '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--success-text);margin-right:5px"></span>'
+      : '';
+    const peakGb = s.peak_mem_mb >= 1024 ? `${(s.peak_mem_mb / 1024).toFixed(1)} GB` : `${Math.round(s.peak_mem_mb || 0)} MB`;
+    const cmd = s.command || '(未记录命令)';
+    const cmdJs = cmd.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const uColor = historyUserColor(s.user);
+    return `
+      <tr>
+        <td style="white-space:nowrap">
+          <div style="font-weight:600;color:${isActive ? 'var(--success-text)' : 'var(--text)'}">${statusDot}${escapeHtml(startStr)} → ${escapeHtml(endStr)}</div>
+          <div style="font-size:11px;color:var(--text-subtle)">持续 ${_historyDurationStr(dur)}</div>
+        </td>
+        <td style="white-space:nowrap"><span class="meta-tag">GPU ${escapeHtml(s.gpu_index)}</span></td>
+        <td style="white-space:nowrap">
+          <span style="display:inline-flex;align-items:center;gap:5px;font-weight:700;color:var(--text-strong)">
+            <span class="history-dot" style="background:${uColor}"></span>${escapeHtml(s.user)}
+          </span>
+          <span style="font-size:11px;color:var(--text-subtle);margin-left:4px">PID ${escapeHtml(s.pid)}</span>
+        </td>
+        <td style="white-space:nowrap;font-weight:600">${peakGb}</td>
+        <td>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="history-cmd-cell" data-tip="${escapeHtml(cmd)}">${escapeHtml(cmd)}</div>
+            ${s.command ? `<button type="button" class="btn-tiny" style="flex-shrink:0" onclick="if(typeof copyAddressValue==='function') copyAddressValue('${cmdJs}', '进程命令')">复制</button>` : ''}
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+  return {matchedCount: filtered.length, rowsHtml};
+}
+
+function _formatInstantUsersAtPoint(point, gpuFilter) {
+  const map = point && point.gpu_users;
+  if (!map || typeof map !== 'object') return '';
+  const parts = [];
+  Object.keys(map).sort((a, b) => Number(a) - Number(b)).forEach(idx => {
+    if (gpuFilter !== 'all' && String(idx) !== String(gpuFilter)) return;
+    const arr = map[idx];
+    if (!Array.isArray(arr) || !arr.length) return;
+    const desc = arr.map(it => `${it.u}${it.c ? '(' + it.c + ')' : ''}`).join(', ');
+    parts.push(`GPU ${idx}: ${desc}`);
+  });
+  return parts.join(' · ');
+}
+
+function updateHistoryHover(event, panelId) {
+  const st = _historyInteractiveState;
+  if (!st || !st.points.length) return;
+  const svg = document.getElementById(`history-svg-${panelId}`);
+  if (!svg || !svg.getScreenCTM) return;
   const matrix = svg.getScreenCTM();
   if (!matrix) return;
-  const point = svg.createSVGPoint();
-  point.x = event.clientX;
-  point.y = event.clientY;
-  const svgPoint = point.matrixTransform(matrix.inverse());
-  const svgX = Math.max(hoverData.left, Math.min(hoverData.width - hoverData.right, svgPoint.x));
-  let best = hoverData.points[0];
+  const pt = svg.createSVGPoint();
+  pt.x = event.clientX;
+  pt.y = event.clientY;
+  const svgPt = pt.matrixTransform(matrix.inverse());
+  const svgX = Math.max(st.left, Math.min(st.width - st.right, svgPt.x));
+
+  let best = st.points[0];
   let bestDist = Infinity;
-  hoverData.points.forEach(point => {
-    const dist = Math.abs(hoverData.xFor(point.timestamp) - svgX);
+  st.points.forEach(p => {
+    const dist = Math.abs(st.xFor(p.timestamp) - svgX);
     if (dist < bestDist) {
-      best = point;
+      best = p;
       bestDist = dist;
     }
   });
 
-  const x = hoverData.xFor(best.timestamp);
-  const hoverGroup = document.getElementById('history-hover-group');
-  const hoverLine = document.getElementById('history-hover-line');
-  const hoverDots = document.getElementById('history-hover-dots');
-  if (hoverGroup) hoverGroup.style.opacity = '1';
-  if (hoverLine) {
-    hoverLine.setAttribute('x1', x);
-    hoverLine.setAttribute('x2', x);
-  }
-  if (hoverDots) {
-    hoverDots.innerHTML = hoverData.series.map(def => {
-      const value = historyValue(best, def.key);
-      if (!Number.isFinite(value)) return '';
-      return `<circle cx="${x.toFixed(1)}" cy="${hoverData.yFor(value, def).toFixed(1)}" r="4.2" fill="${def.color}" stroke="var(--surface)" stroke-width="2"></circle>`;
+  const x = st.xFor(best.timestamp);
+  // Synchronize crosshair across EVERY rendered panel!
+  st.panels.forEach(pInfo => {
+    const g = document.getElementById(`history-hover-group-${pInfo.id}`);
+    const ln = document.getElementById(`history-hover-line-${pInfo.id}`);
+    const dots = document.getElementById(`history-hover-dots-${pInfo.id}`);
+    if (g) g.style.opacity = '1';
+    if (ln) {
+      ln.setAttribute('x1', x.toFixed(1));
+      ln.setAttribute('x2', x.toFixed(1));
+    }
+    if (dots) {
+      dots.innerHTML = pInfo.visibleSeries.map(def => {
+        const val = historyValue(best, def.key);
+        if (!Number.isFinite(val)) return '';
+        return `<circle cx="${x.toFixed(1)}" cy="${pInfo.yFor(val).toFixed(1)}" r="4" fill="${def.color}" stroke="var(--surface)" stroke-width="1.8"></circle>`;
+      }).join('');
+    }
+    const tip = document.getElementById(`history-tooltip-${pInfo.id}`);
+    if (tip && pInfo.id !== panelId) tip.style.display = 'none';
+  });
+
+  // Show rich tooltip on the actively hovered panel
+  const activePanel = st.panels.find(p => p.id === panelId);
+  const tooltip = document.getElementById(`history-tooltip-${panelId}`);
+  const wrap = document.getElementById(`history-wrap-${panelId}`);
+  if (activePanel && tooltip && wrap) {
+    const rows = activePanel.visibleSeries.map(def => {
+      const val = historyValue(best, def.key);
+      if (!Number.isFinite(val)) return '';
+      let extra = '';
+      if (panelId === 'system') {
+        if (def.key === 'cpu_pct' && best.cpu_load1 != null) extra = ` (Load ${best.cpu_load1})`;
+        else if (def.key === 'memory_pct' && best.memory_used_gb != null) extra = ` (${best.memory_used_gb}/${best.memory_total_gb}G)`;
+        else if (def.key === 'disk_pct' && best.disk_free_gb != null) extra = ` (空 ${best.disk_free_gb}G)`;
+      }
+      return `<div class="history-tooltip-row">
+        <span class="history-tooltip-label"><span class="history-dot" style="background:${def.color}"></span>${escapeHtml(def.shortLabel || def.label)}</span>
+        <strong>${val.toFixed(activePanel.decimals)}${def.unit}${escapeHtml(extra)}</strong>
+      </div>`;
     }).join('');
+    const procHint = _formatInstantUsersAtPoint(best, historyGpuFilter);
+    const procHtml = procHint
+      ? `<div style="margin-top:5px;padding-top:5px;border-top:1px solid var(--border);font-size:11px;color:var(--local-text)">&#128100; ${escapeHtml(procHint)}</div>`
+      : '';
+    tooltip.innerHTML = `<div class="history-tooltip-title">${formatHistoryTooltipTime(best.timestamp)}</div>${rows}${procHtml}`;
+    tooltip.style.display = 'block';
+
+    const rect = wrap.getBoundingClientRect();
+    const tw = tooltip.offsetWidth || 190;
+    const th = tooltip.offsetHeight || 110;
+    let lx = event.clientX - rect.left + 14;
+    let ty = event.clientY - rect.top + 10;
+    if (lx + tw > rect.width - 6) lx = event.clientX - rect.left - tw - 14;
+    if (ty + th > rect.height - 6) ty = Math.max(4, rect.height - th - 6);
+    tooltip.style.left = Math.max(6, lx) + 'px';
+    tooltip.style.top = Math.max(4, ty) + 'px';
   }
 
-  const rows = hoverData.series.map(def => {
-    const value = historyValue(best, def.key);
-    if (!Number.isFinite(value)) return '';
-    return `<div class="history-tooltip-row">
-      <span class="history-tooltip-label"><span class="history-dot" style="background:${def.color}"></span>${def.label}</span>
-      <strong>${value.toFixed(1)}${def.unit}</strong>
-    </div>`;
-  }).join('');
-  tooltip.innerHTML = `<div class="history-tooltip-title">${formatHistoryTooltipTime(best.timestamp)}</div>${rows}`;
-  tooltip.style.display = 'block';
-
-  const chart = document.getElementById('history-chart');
-  const chartRect = chart.getBoundingClientRect();
-  const tooltipWidth = tooltip.offsetWidth || 180;
-  const tooltipHeight = tooltip.offsetHeight || 120;
-  let left = event.clientX - chartRect.left + 14;
-  let top = event.clientY - chartRect.top + 14;
-  if (left + tooltipWidth > chartRect.width - 8) left = event.clientX - chartRect.left - tooltipWidth - 14;
-  if (top + tooltipHeight > chartRect.height - 8) top = event.clientY - chartRect.top - tooltipHeight - 14;
-  tooltip.style.left = Math.max(8, left) + 'px';
-  tooltip.style.top = Math.max(8, top) + 'px';
+  // Update sticky inspector bar
+  const inspector = document.getElementById('history-inspector-bar');
+  if (inspector) {
+    const who = _formatInstantUsersAtPoint(best, historyGpuFilter);
+    const pwrStr = best.gpu_power_total_w != null ? ` · 整机显卡功耗 ${Math.round(best.gpu_power_total_w)}W` : '';
+    inspector.innerHTML = `
+      <span><strong style="color:var(--text-strong)">&#128338; ${formatHistoryTooltipTime(best.timestamp)}</strong>${escapeHtml(pwrStr)}</span>
+      <span style="color:${who ? 'var(--local-text)' : 'var(--text-subtle)'};font-weight:${who ? '600' : '400'}">${
+        who ? '当时占用：' + escapeHtml(who) : '该时刻无活跃用户 GPU 进程快照'
+      }</span>
+    `;
+  }
 }
 
 function hideHistoryHover() {
-  const hoverGroup = document.getElementById('history-hover-group');
-  const tooltip = document.getElementById('history-tooltip');
-  if (hoverGroup) hoverGroup.style.opacity = '0';
-  if (tooltip) tooltip.style.display = 'none';
+  const st = _historyInteractiveState;
+  if (!st) return;
+  st.panels.forEach(pInfo => {
+    const g = document.getElementById(`history-hover-group-${pInfo.id}`);
+    const tip = document.getElementById(`history-tooltip-${pInfo.id}`);
+    if (g) g.style.opacity = '0';
+    if (tip) tip.style.display = 'none';
+  });
 }
 
 function renderHistory(data) {
   const chart = document.getElementById('history-chart');
   if (!chart) return;
-  const points = data.points || [];
-  if (!points.length) {
+  historyDataCache = data;
+  const points = (data && data.points) || [];
+  const sessions = (data && data.sessions) || [];
+  const hostMeta = (data && data.host_meta) || null;
+
+  if (!points.length && !sessions.length) {
     chart.innerHTML = '<div class="history-empty">暂无历史数据，将在下次刷新采样后显示。</div>';
     return;
   }
-  const series = historySeries(points);
-  if (!series.length) {
+
+  const validPoints = points.filter(p => Number.isFinite(historyValue(p, 'timestamp')));
+  const allIndices = historyDiscoverGpuIndices(validPoints, sessions, hostMeta);
+  if (historyGpuFilter !== 'all' && !allIndices.includes(String(historyGpuFilter))) {
+    historyGpuFilter = 'all';
+  }
+
+  const panels = historyPanels(validPoints, historyGpuFilter, hostMeta);
+  if (!panels.length && !sessions.length) {
     chart.innerHTML = '<div class="history-empty">该主机已有历史数据，但未记录已启用的数值指标。</div>';
     return;
   }
 
-  const width = 760, height = 280;
-  const hasTemperature = series.some(def => def.unit === '°C');
-  const left = 42, right = hasTemperature ? 46 : 18, top = 24, bottom = 34;
-  const plotW = width - left - right;
-  const plotH = height - top - bottom;
-  const times = points.map(p => historyValue(p, 'timestamp')).filter(Number.isFinite);
+  // Time bounds across points & sessions
+  const times = validPoints.map(p => Number(p.timestamp));
+  sessions.forEach(s => {
+    if (Number.isFinite(Number(s.last_seen))) times.push(Number(s.last_seen));
+  });
   if (!times.length) {
     chart.innerHTML = '<div class="history-empty">历史数据缺少时间戳。</div>';
     return;
   }
-  const minT = Math.min(...times);
+  const rangeSecsMap = {'1h': 3600, '6h': 21600, '24h': 86400, '3d': 259200, '7d': 604800};
   const maxT = Math.max(...times);
+  const minT = validPoints.length >= 2
+    ? Math.min(...validPoints.map(p => Number(p.timestamp)))
+    : Math.min(...times, maxT - (rangeSecsMap[historyRange] || 3600));
   const span = Math.max(maxT - minT, 1);
-  const xFor = ts => left + ((Number(ts) - minT) / span) * plotW;
-  let temperatureMax = 100;
-  const temperatureSeries = series.filter(def => def.unit === '°C');
-  points.forEach(p => {
-    temperatureSeries.forEach(def => {
-      const value = historyValue(p, def.key);
-      if (Number.isFinite(value)) temperatureMax = Math.max(temperatureMax, Math.ceil(value / 20) * 20);
-    });
+  data._maxT = maxT;
+
+  // Update header subtitle with point count
+  const subtitle = document.getElementById('history-subtitle');
+  if (subtitle && data.host) {
+    const hUser = hostMeta && hostMeta.user ? `${hostMeta.user}@` : '';
+    const hHost = (hostMeta && hostMeta.hostname) || data.host;
+    const zPart = hostMeta && hostMeta.zone ? ` · ${hostMeta.zone}` : '';
+    subtitle.textContent = `${hUser}${hHost}${zPart} · 当前范围 ${validPoints.length} 个采样点`;
+  }
+
+  // Compute KPI summary over selected GPU filter
+  let utilSum = 0, utilCnt = 0, utilPeak = null;
+  let memPeakGb = null;
+  let tempPeak = null, fanPeak = null;
+  let powerSum = 0, powerCnt = 0, powerPeak = null;
+  let okCnt = 0;
+
+  validPoints.forEach(p => {
+    if (!p.status || p.status === 'ok' || p.status === 'no_gpu') okCnt++;
+    const checkIndices = historyGpuFilter === 'all' ? allIndices : [String(historyGpuFilter)];
+    if (checkIndices.length) {
+      let stepPower = 0, hasStepPower = false;
+      checkIndices.forEach(idx => {
+        const u = historyValue(p, `gpu_util:${idx}`);
+        if (Number.isFinite(u)) { utilSum += u; utilCnt++; utilPeak = utilPeak === null ? u : Math.max(utilPeak, u); }
+        const m = historyValue(p, `gpu_mem_gb:${idx}`);
+        if (Number.isFinite(m)) { memPeakGb = memPeakGb === null ? m : Math.max(memPeakGb, m); }
+        const t = historyValue(p, `gpu_temp:${idx}`);
+        if (Number.isFinite(t)) { tempPeak = tempPeak === null ? t : Math.max(tempPeak, t); }
+        const fn = historyValue(p, `gpu_fan:${idx}`);
+        if (Number.isFinite(fn)) { fanPeak = fanPeak === null ? fn : Math.max(fanPeak, fn); }
+        const pw = historyValue(p, `gpu_power:${idx}`);
+        if (Number.isFinite(pw)) { stepPower += pw; hasStepPower = true; }
+      });
+      if (hasStepPower) {
+        powerSum += stepPower;
+        powerCnt++;
+        powerPeak = powerPeak === null ? stepPower : Math.max(powerPeak, stepPower);
+      }
+    }
+    if (utilCnt === 0 && historyGpuFilter === 'all') {
+      const ua = historyValue(p, 'gpu_util_avg');
+      if (Number.isFinite(ua)) { utilSum += ua; utilCnt++; utilPeak = utilPeak === null ? ua : Math.max(utilPeak, ua); }
+    }
   });
-  const yFor = (value, def) => {
-    const max = def && def.unit === '°C' ? temperatureMax : 100;
-    return top + (1 - Math.max(0, Math.min(max, Number(value))) / max) * plotH;
-  };
-  const validPoints = points.filter(p => Number.isFinite(historyValue(p, 'timestamp')));
-  const grid = [0, 25, 50, 75, 100].map(v => {
-    const y = yFor(v);
-    return `<line x1="${left}" y1="${y}" x2="${width - right}" y2="${y}" stroke="var(--border)" stroke-width="1"></line>
-      <text x="${left - 10}" y="${y + 4}" text-anchor="end" fill="var(--text-subtle)" font-size="11">${v}</text>
-      ${hasTemperature ? `<text x="${width - right + 10}" y="${y + 4}" fill="var(--text-subtle)" font-size="11">${v / 100 * temperatureMax}</text>` : ''}`;
-  }).join('');
-  const xLabels = [minT, minT + span / 2, maxT].map((ts, i) => {
-    const x = i === 0 ? left : i === 2 ? width - right : xFor(ts);
-    const anchor = i === 0 ? 'start' : i === 2 ? 'end' : 'middle';
-    return `<text x="${x}" y="${height - 10}" text-anchor="${anchor}" fill="var(--text-subtle)" font-size="11">${formatHistoryTime(ts)}</text>`;
-  }).join('');
-  const lines = series.map(def => {
-    const segments = [];
-    let coords = [];
-    points.forEach(p => {
-      const value = historyValue(p, def.key);
-      if (!Number.isFinite(historyValue(p, 'timestamp')) || !Number.isFinite(value)) {
-        if (coords.length) segments.push(coords);
-        coords = [];
-        return;
-      }
-      coords.push(`${xFor(p.timestamp).toFixed(1)},${yFor(value, def).toFixed(1)}`);
-    });
-    if (coords.length) segments.push(coords);
-    return segments.map(segment => {
-      if (segment.length === 1) {
-        const [x, y] = segment[0].split(',');
-        return `<circle cx="${x}" cy="${y}" r="3" fill="${def.color}"></circle>`;
-      }
-      return `<polyline points="${segment.join(' ')}" fill="none" stroke="${def.color}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"></polyline>`;
+
+  const userHours = _computeUserGpuHours(sessions, minT, maxT, historyGpuFilter);
+  const totalGpuHours = userHours.reduce((s, x) => s + x.hours, 0);
+  const onlinePct = validPoints.length ? Math.round((okCnt / validPoints.length) * 100) : 100;
+
+  // GPU filter pills bar
+  const gpuFilterHtml = allIndices.length > 0 ? `
+    <div class="history-toolbar-row">
+      <div class="history-gpu-pills">
+        <span style="font-size:12px;color:var(--text-subtle);font-weight:600">视角切换：</span>
+        <button type="button" class="history-gpu-pill${historyGpuFilter === 'all' ? ' active' : ''}" onclick="setHistoryGpuFilter('all')">全部显卡 (${allIndices.length})</button>
+        ${allIndices.map(idx => {
+          const gName = (hostMeta && hostMeta.gpus && hostMeta.gpus[idx] && hostMeta.gpus[idx].name) || '';
+          return `<button type="button" class="history-gpu-pill${String(historyGpuFilter) === idx ? ' active' : ''}" onclick="setHistoryGpuFilter('${idx}')" ${gName ? `data-tip="${escapeHtml(gName)}"` : ''}>
+            <span class="history-dot" style="background:${historyGpuColor(idx)}"></span>GPU ${idx}
+          </button>`;
+        }).join('')}
+      </div>
+      <div style="font-size:11.5px;color:var(--text-subtle)">点击任意图例标签可单独隐藏 / 恢复对应曲线</div>
+    </div>
+  ` : '';
+
+  const kpiHtml = `
+    <div class="history-kpi-grid">
+      <div class="history-kpi-card">
+        <div class="history-kpi-label">${historyGpuFilter === 'all' ? 'GPU 平均 / 峰值利用率' : `GPU ${historyGpuFilter} 平均 / 峰值利用率`}</div>
+        <div class="history-kpi-val">${utilCnt ? `${(utilSum / utilCnt).toFixed(1)}%` : 'N/A'} <span style="font-size:13px;font-weight:600;color:var(--text-muted)">/ ${utilPeak !== null ? utilPeak.toFixed(0) + '%' : 'N/A'}</span></div>
+        <div class="history-kpi-sub">在线采样率 ${onlinePct}%</div>
+      </div>
+      <div class="history-kpi-card">
+        <div class="history-kpi-label">${historyGpuFilter === 'all' ? '单卡最高已用显存' : `GPU ${historyGpuFilter} 峰值显存`}</div>
+        <div class="history-kpi-val">${memPeakGb !== null ? `${memPeakGb.toFixed(1)} GB` : 'N/A'}</div>
+        <div class="history-kpi-sub">${allIndices.length ? `共 ${allIndices.length} 张加速器` : '显存水位'}</div>
+      </div>
+      <div class="history-kpi-card">
+        <div class="history-kpi-label">温度峰值${fanPeak !== null ? ' · 风扇峰值' : ''}</div>
+        <div class="history-kpi-val">${tempPeak !== null ? `${tempPeak.toFixed(0)}°C` : 'N/A'}${fanPeak !== null ? ` <span style="font-size:13px;color:var(--local-text)">· ${fanPeak.toFixed(0)}%</span>` : ''}</div>
+        <div class="history-kpi-sub">${fanPeak !== null ? '含主动风扇转速传感器' : '散热监控'}</div>
+      </div>
+      <div class="history-kpi-card">
+        <div class="history-kpi-label">${historyGpuFilter === 'all' ? '显卡总功耗 (均值 / 峰值)' : `GPU ${historyGpuFilter} 功耗 (均值 / 峰值)`}</div>
+        <div class="history-kpi-val">${powerCnt ? `${Math.round(powerSum / powerCnt)}W` : 'N/A'}${powerPeak !== null ? ` <span style="font-size:13px;font-weight:600;color:var(--warning-text)">/ ${Math.round(powerPeak)}W</span>` : ''}</div>
+        <div class="history-kpi-sub">${powerCnt ? '实时电表采样' : '设备未上报功耗或旧记录'}</div>
+      </div>
+      <div class="history-kpi-card">
+        <div class="history-kpi-label">活跃用户 · 累计占用卡时</div>
+        <div class="history-kpi-val">${userHours.length} 人 <span style="font-size:13px;font-weight:600;color:var(--local-text)">· ${totalGpuHours.toFixed(1)} 卡时</span></div>
+        <div class="history-kpi-sub">归档进程 ${sessions.length} 条</div>
+      </div>
+    </div>
+  `;
+
+  // Render independent coordinate panels
+  const width = 560, left = 42, right = 14, top = 16, bottom = 26;
+  const plotW = width - left - right;
+  const xFor = ts => left + ((Number(ts) - minT) / span) * plotW;
+  const xTicks = [minT, minT + span * 0.25, minT + span * 0.5, minT + span * 0.75, maxT];
+  const latest = validPoints[validPoints.length - 1] || {};
+
+  const interactivePanels = [];
+  const panelsHtml = panels.map((panel, pIdx) => {
+    const height = panel.compact ? 160 : 185;
+    const plotH = height - top - bottom;
+    const ySpan = Math.max(panel.yMax - panel.yMin, 1);
+    const yFor = val => top + (1 - Math.max(0, Math.min(panel.yMax - panel.yMin, Number(val) - panel.yMin)) / ySpan) * plotH;
+
+    const visibleSeries = panel.series.filter(d => !historyHiddenSeries.has(d.key));
+    interactivePanels.push({id: panel.id, yFor, decimals: panel.decimals, visibleSeries});
+
+    const ySteps = [0, 0.25, 0.5, 0.75, 1].map(r => {
+      const v = panel.yMin + r * ySpan;
+      const y = yFor(v);
+      const labelTxt = Number.isInteger(v) ? String(v) : v.toFixed(1);
+      return `<line x1="${left}" y1="${y.toFixed(1)}" x2="${width - right}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="1"></line>
+        <text x="${left - 7}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-subtle)" font-size="10.5">${labelTxt}</text>`;
     }).join('');
-  }).join('');
-  const latest = points[points.length - 1] || {};
-  const legend = series.map(def => {
-    const number = historyValue(latest, def.key);
-    const value = Number.isFinite(number) ? `${number.toFixed(1)}${def.unit}` : 'N/A';
-    return `<span class="history-legend-item"><span class="history-dot" style="background:${def.color}"></span>${def.label}: ${value}</span>`;
+
+    const refHtml = (panel.refLine && panel.refLine.value > panel.yMin && panel.refLine.value <= panel.yMax)
+      ? `<line x1="${left}" y1="${yFor(panel.refLine.value).toFixed(1)}" x2="${width - right}" y2="${yFor(panel.refLine.value).toFixed(1)}" stroke="${panel.refLine.color}" stroke-width="1.2" stroke-dasharray="4 3"></line>
+         <text x="${width - right - 4}" y="${(yFor(panel.refLine.value) - 4).toFixed(1)}" text-anchor="end" fill="${panel.refLine.color}" font-size="9.5">${escapeHtml(panel.refLine.label)}</text>`
+      : '';
+
+    const xLabels = [xTicks[0], xTicks[2], xTicks[4]].map((ts, i) => {
+      const x = i === 0 ? left : i === 2 ? width - right : xFor(ts);
+      const anchor = i === 0 ? 'start' : i === 2 ? 'end' : 'middle';
+      return `<text x="${x.toFixed(1)}" y="${height - 7}" text-anchor="${anchor}" fill="var(--text-subtle)" font-size="10.5">${formatHistoryTime(ts)}</text>`;
+    }).join('');
+
+    const lines = visibleSeries.map(def => {
+      const segments = [];
+      let coords = [];
+      validPoints.forEach(p => {
+        const val = historyValue(p, def.key);
+        if (!Number.isFinite(val)) {
+          if (coords.length) segments.push(coords);
+          coords = [];
+          return;
+        }
+        coords.push([xFor(p.timestamp), yFor(val)]);
+      });
+      if (coords.length) segments.push(coords);
+
+      const dashAttr = def.dashed ? ' stroke-dasharray="4 3"' : '';
+      return segments.map(seg => {
+        if (seg.length === 1) {
+          return `<circle cx="${seg[0][0].toFixed(1)}" cy="${seg[0][1].toFixed(1)}" r="3" fill="${def.color}"></circle>`;
+        }
+        const ptsStr = seg.map(c => `${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' ');
+        // Subtle area fill when single series is shown in panel
+        const areaHtml = (visibleSeries.length === 1 && !def.dashed)
+          ? `<polygon points="${seg[0][0].toFixed(1)},${(top + plotH).toFixed(1)} ${ptsStr} ${seg[seg.length - 1][0].toFixed(1)},${(top + plotH).toFixed(1)}" fill="${def.color}" fill-opacity="0.10"></polygon>`
+          : '';
+        return `${areaHtml}<polyline points="${ptsStr}" fill="none" stroke="${def.color}" stroke-width="${def.dashed ? '1.7' : '2.1'}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}></polyline>`;
+      }).join('');
+    }).join('');
+
+    const legend = panel.series.map(def => {
+      const muted = historyHiddenSeries.has(def.key);
+      const latestVal = historyValue(latest, def.key);
+      const valStr = Number.isFinite(latestVal) ? `${latestVal.toFixed(panel.decimals)}${def.unit}` : 'N/A';
+      const keyJs = def.key.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      return `<span class="history-legend-item${muted ? ' muted-series' : ''}" onclick="toggleHistorySeries('${keyJs}')" title="点击切换显示 / 隐藏">
+        <span class="history-dot" style="background:${def.color}"></span>${escapeHtml(def.label)}: ${valStr}
+      </span>`;
+    }).join('');
+
+    // Odd trailing panel spans full width for balanced grid
+    const spanFull = (panels.length % 2 === 1 && pIdx === panels.length - 1);
+    return `
+      <div class="history-panel-card${panel.compact ? ' compact-svg' : ''}${spanFull ? ' span-full' : ''}">
+        <div class="history-panel-head">
+          <div class="history-panel-title">${escapeHtml(panel.title)}</div>
+          <span class="history-panel-unit">单位: ${escapeHtml(panel.unit)}</span>
+        </div>
+        <div class="history-panel-svg-wrap" id="history-wrap-${panel.id}">
+          <svg id="history-svg-${panel.id}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(panel.title)}">
+            ${ySteps}
+            ${refHtml}
+            ${xLabels}
+            ${lines}
+            <g class="history-hover" id="history-hover-group-${panel.id}">
+              <line id="history-hover-line-${panel.id}" x1="${left}" y1="${top}" x2="${left}" y2="${height - bottom}" stroke="var(--text-subtle)" stroke-width="1.2" stroke-dasharray="4 3"></line>
+              <g id="history-hover-dots-${panel.id}"></g>
+            </g>
+            <rect x="${left}" y="${top}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair" id="history-hit-${panel.id}"></rect>
+          </svg>
+          <div class="history-tooltip" id="history-tooltip-${panel.id}"></div>
+        </div>
+        <div class="history-legend">${legend}</div>
+      </div>
+    `;
   }).join('');
 
-  chart.innerHTML = `
-    <svg id="history-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="历史趋势图">
-      <rect x="${left}" y="${top}" width="${plotW}" height="${plotH}" fill="transparent"></rect>
-      ${grid}
-      <text x="${left - 10}" y="14" text-anchor="end" fill="var(--text-subtle)" font-size="11">%</text>
-      ${hasTemperature ? `<text x="${width - right + 10}" y="14" fill="var(--text-subtle)" font-size="11">°C</text>` : ''}
-      ${xLabels}
-      ${lines}
-      <g class="history-hover" id="history-hover-group">
-        <line id="history-hover-line" x1="${left}" y1="${top}" x2="${left}" y2="${height - bottom}" stroke="var(--text-subtle)" stroke-width="1.3" stroke-dasharray="4 4"></line>
-        <g id="history-hover-dots"></g>
-      </g>
-      <rect x="${left}" y="${top}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair" id="history-hit-area"></rect>
-    </svg>
-    <div class="history-tooltip" id="history-tooltip"></div>
-    <div class="history-legend">${legend}</div>
-  `;
-  const hitArea = document.getElementById('history-hit-area');
-  const hoverData = {points: validPoints, series, width, left, right, xFor, yFor};
-  if (hitArea) {
-    hitArea.onmousemove = event => updateHistoryHover(event, hoverData);
-    hitArea.onmouseleave = hideHistoryHover;
+  // Render GPU User Occupancy Swimlanes (Gantt) if sessions exist
+  let ganttHtml = '';
+  const swimlaneIndices = historyGpuFilter === 'all' ? allIndices : [String(historyGpuFilter)];
+  const ganttSessions = sessions.filter(s => swimlaneIndices.includes(String(s.gpu_index)));
+  if (ganttSessions.length > 0 && swimlaneIndices.length > 0) {
+    const laneH = 24, gTop = 10, gBottom = 22, gLeft = 58, gRight = 14, gWidth = 920;
+    const gPlotW = gWidth - gLeft - gRight;
+    const gxFor = ts => gLeft + Math.max(0, Math.min(1, (Number(ts) - minT) / span)) * gPlotW;
+    const gHeight = gTop + swimlaneIndices.length * laneH + gBottom;
+
+    const lanesSvg = swimlaneIndices.map((idx, li) => {
+      const y = gTop + li * laneH;
+      const laneBars = ganttSessions
+        .filter(s => String(s.gpu_index) === idx)
+        .map(s => {
+          const x1 = gxFor(Math.max(minT, s.first_seen));
+          const x2 = Math.max(x1 + 3.5, gxFor(Math.min(maxT, Math.max(s.first_seen, s.last_seen))));
+          const col = historyUserColor(s.user);
+          const dur = _historyDurationStr(Math.max(1, s.last_seen - s.first_seen));
+          const peakGb = s.peak_mem_mb >= 1024 ? `${(s.peak_mem_mb / 1024).toFixed(1)}GB` : `${Math.round(s.peak_mem_mb || 0)}MB`;
+          const tip = `${s.user} · GPU ${idx} · PID ${s.pid}\n时间: ${formatHistoryTime(s.first_seen)} ~ ${formatHistoryTime(s.last_seen)} (${dur})\n峰值显存: ${peakGb}\n命令: ${s.command || ''}`;
+          const showText = (x2 - x1) >= 46;
+          return `<g data-tip="${escapeHtml(tip)}" style="cursor:pointer">
+            <rect x="${x1.toFixed(1)}" y="${(y + 3).toFixed(1)}" width="${(x2 - x1).toFixed(1)}" height="${laneH - 6}" rx="4" fill="${col}" fill-opacity="0.82"></rect>
+            ${showText ? `<text x="${(x1 + 5).toFixed(1)}" y="${(y + 15).toFixed(1)}" fill="#fff" font-size="10" font-weight="700">${escapeHtml(String(s.user).slice(0, 10))}</text>` : ''}
+          </g>`;
+        }).join('');
+
+      return `
+        <line x1="${gLeft}" y1="${y + laneH}" x2="${gWidth - gRight}" y2="${y + laneH}" stroke="var(--border)" stroke-width="0.8"></line>
+        <text x="${gLeft - 8}" y="${y + 15}" text-anchor="end" fill="var(--text-muted)" font-size="11" font-weight="600">GPU ${idx}</text>
+        ${laneBars}
+      `;
+    }).join('');
+
+    const gxLabels = [minT, minT + span / 2, maxT].map((ts, i) => {
+      const x = i === 0 ? gLeft : i === 2 ? gWidth - gRight : gxFor(ts);
+      const anchor = i === 0 ? 'start' : i === 2 ? 'end' : 'middle';
+      return `<text x="${x.toFixed(1)}" y="${gHeight - 5}" text-anchor="${anchor}" fill="var(--text-subtle)" font-size="10.5">${formatHistoryTime(ts)}</text>`;
+    }).join('');
+
+    const userChips = userHours.map(uh => {
+      const pct = totalGpuHours > 0 ? Math.round((uh.hours / totalGpuHours) * 100) : 0;
+      const uJs = uh.user.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      const isSelected = historyProcQuery.trim().toLowerCase() === uh.user.toLowerCase();
+      return `<span class="history-user-chip${isSelected ? ' active' : ''}" onclick="setHistoryProcQuery('${isSelected ? '' : uJs}', true)" title="点击按该用户筛选下方历史进程表">
+        <span class="history-dot" style="background:${historyUserColor(uh.user)}"></span>
+        ${escapeHtml(uh.user)} · ${uh.hours.toFixed(1)} 卡时 (${pct}%)
+      </span>`;
+    }).join('');
+
+    ganttHtml = `
+      <div class="history-section-card">
+        <div class="history-panel-head">
+          <div class="history-panel-title">&#128101; GPU 占用人时间轴与卡时分布</div>
+          <span class="history-panel-unit">悬停色块可查看起止时间、峰值显存与完整启动命令</span>
+        </div>
+        <div class="history-user-chips">${userChips}</div>
+        <div style="margin-top:10px;width:100%;overflow-x:auto">
+          <svg viewBox="0 0 ${gWidth} ${gHeight}" style="width:100%;height:${Math.max(76, gHeight)}px;display:block">
+            ${lanesSvg}
+            ${gxLabels}
+          </svg>
+        </div>
+      </div>
+    `;
   }
+
+  // Render Historical Process & User Table
+  const {rowsHtml, matchedCount} = _buildHistoryProcRows(sessions, maxT);
+  const procSectionHtml = `
+    <div class="history-section-card">
+      <div class="history-toolbar-row">
+        <div>
+          <div class="history-panel-title">&#128203; 历史运行程序与占用记录</div>
+          <div style="font-size:11px;color:var(--text-subtle);margin-top:2px" id="history-proc-count">共 ${matchedCount} 条进程记录</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input class="f-input" style="width:240px;padding:5px 10px;font-size:12px" value="${escapeHtml(historyProcQuery)}" placeholder="筛选用户名 / 程序名 / 参数 / PID…" oninput="setHistoryProcQuery(this.value, false)">
+          ${historyProcQuery ? `<button type="button" class="btn-tiny" onclick="setHistoryProcQuery('', true)">清除</button>` : ''}
+        </div>
+      </div>
+      <div class="history-proc-table-wrap">
+        <table class="history-proc-table">
+          <thead>
+            <tr>
+              <th>活跃时间段 / 时长</th>
+              <th>显卡</th>
+              <th>占用人 / PID</th>
+              <th>峰值显存</th>
+              <th>启动命令 (悬停查看完整参数)</th>
+            </tr>
+          </thead>
+          <tbody id="history-proc-tbody">${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  chart.innerHTML = `
+    ${gpuFilterHtml}
+    ${kpiHtml}
+    ${panels.length ? `
+      <div class="history-inspector" id="history-inspector-bar">
+        <span>&#128269; 将鼠标移入下方任意图表，可跨面板同步对齐时间线并查看该时刻的占用人与程序</span>
+        <span>坐标系已按物理量纲独立拆分</span>
+      </div>
+      <div class="history-panels-grid">${panelsHtml}</div>
+    ` : ''}
+    ${ganttHtml}
+    ${procSectionHtml}
+  `;
+
+  _historyInteractiveState = {
+    points: validPoints,
+    panels: interactivePanels,
+    width,
+    left,
+    right,
+    xFor,
+  };
+
+  interactivePanels.forEach(pInfo => {
+    const hit = document.getElementById(`history-hit-${pInfo.id}`);
+    if (hit) {
+      hit.onmousemove = ev => updateHistoryHover(ev, pInfo.id);
+      hit.onmouseleave = hideHistoryHover;
+    }
+  });
 }
 
 function renderSummary(hosts) {
@@ -4788,11 +5681,23 @@ function renderGPU(gpu, hostUser, isAllowedForAgent) {
     `;
   }
 
+  const powerKnown = gpu.power_draw_w != null && gpu.power_draw_w >= 0;
+  const fanKnown = gpu.fan_speed_pct != null && gpu.fan_speed_pct >= 0;
+  const fanBadge = (!isTpu && fanKnown)
+    ? `<span class="meta-tag" data-tip="风扇转速 ${Math.round(gpu.fan_speed_pct)}%">&#127744; ${Math.round(gpu.fan_speed_pct)}%</span>`
+    : '';
+  const powerValueHtml = powerKnown
+    ? (gpu.power_limit_w ? `${Math.round(gpu.power_draw_w)}<span style="font-size:11px;font-weight:500;color:var(--text-subtle)">/${Math.round(gpu.power_limit_w)}W</span>` : `${Math.round(gpu.power_draw_w)}W`)
+    : '';
+
   return `
     <div class="gpu-item${isAllowedForAgent === false ? ' gpu-locked' : ''}">
       <div class="gpu-title">
         <span class="gpu-name">${chipLabel} ${gpu.index}: ${escapeHtml(gpu.name)}${lockTag}${hangTag}</span>
-        ${isTpu || !tempKnown ? '' : `<span class="gpu-temp ${tempClass(gpu.temperature_c)}">${gpu.temperature_c}&deg;C</span>`}
+        <span style="display:inline-flex;align-items:center;gap:5px">
+          ${fanBadge}
+          ${isTpu || !tempKnown ? '' : `<span class="gpu-temp ${tempClass(gpu.temperature_c)}">${gpu.temperature_c}&deg;C</span>`}
+        </span>
       </div>
       <div class="bar-container">
         <div class="bar-label">
@@ -4822,6 +5727,12 @@ function renderGPU(gpu, hostUser, isAllowedForAgent) {
           <div class="stat-value" style="color:var(--text-muted)">${isTpu || !tempKnown ? 'N/A' : `${gpu.temperature_c}&deg;C`}</div>
           <div class="stat-label">温度</div>
         </div>
+        ${powerKnown ? `
+          <div class="stat">
+            <div class="stat-value">${powerValueHtml}</div>
+            <div class="stat-label">功耗</div>
+          </div>
+        ` : ''}
       </div>
     </div>
   `;

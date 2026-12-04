@@ -154,6 +154,95 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(sample["gpu_util_avg"], 0)
         self.assertEqual(sample["gpu_temperatures_c"], {"0": 39, "3": None})
 
+    def test_power_and_fan_parsing_for_nvidia_and_metax(self):
+        nv_gpus = server._build_gpus(
+            "0, NVIDIA RTX 4090, 24564, 18200, 6100, 92, 68, 342.65, 450.00, 74\n"
+            "1, NVIDIA A100-SXM4-80GB, 81920, 40000, 41920, 80, 54, 295.4, 400.0, [N/A]"
+        )
+        self.assertEqual(nv_gpus[0]["power_draw_w"], 342.6)
+        self.assertEqual(nv_gpus[0]["power_limit_w"], 450.0)
+        self.assertEqual(nv_gpus[0]["fan_speed_pct"], 74.0)
+        # Passive server GPU reports [N/A] fan -> None without error
+        self.assertEqual(nv_gpus[1]["power_draw_w"], 295.4)
+        self.assertIsNone(nv_gpus[1]["fan_speed_pct"])
+
+        mx_out = (
+            "| 0       MetaX C500  Off | 0000:0e:00.0 | 85%  Native |\n"
+            "| 58C  218W / 350W  P0    | 32000/65536 MiB | Available |\n"
+        )
+        mx_gpus = server._build_mx_gpus(mx_out)
+        self.assertEqual(len(mx_gpus), 1)
+        self.assertEqual(mx_gpus[0]["power_draw_w"], 218.0)
+        self.assertEqual(mx_gpus[0]["power_limit_w"], 350.0)
+        self.assertIsNone(mx_gpus[0]["fan_speed_pct"])
+
+    def test_process_sessions_merge_peak_vram_pid_reuse_and_3d_api(self):
+        def make_host(mem_mb, elapsed_s, cmd="python /workspace/train_sft.py --lr 2e-5"):
+            return {
+                "alias": "gpu-srv",
+                "hostname": "10.0.0.8",
+                "status": "ok",
+                "gpus": [
+                    {
+                        "index": 0,
+                        "name": "RTX 4090",
+                        "memory_total_mb": 24564,
+                        "memory_used_mb": mem_mb,
+                        "memory_free_mb": 24564 - mem_mb,
+                        "gpu_utilization_pct": 96,
+                        "temperature_c": 67,
+                        "power_draw_w": 330.5,
+                        "power_limit_w": 450.0,
+                        "fan_speed_pct": 68.0,
+                        "processes": [
+                            {
+                                "pid": 43210,
+                                "user": "alice",
+                                "gpu_memory_mb": mem_mb,
+                                "elapsed_seconds": elapsed_s,
+                                "command": cmd,
+                            }
+                        ],
+                    }
+                ],
+                "system": {
+                    "cpu": {"usage_pct": 42.0, "cores": 32, "load1": 6.4},
+                    "memory": {"total_bytes": 128 * 1024**3, "used_bytes": 64 * 1024**3, "usage_pct": 50.0},
+                    "disk": {"total_bytes": 1000 * 1024**3, "free_bytes": 400 * 1024**3, "usage_pct": 60.0},
+                },
+            }
+
+        t0 = self.now - 3600
+        with patch.object(server, "HISTORY_PATH", str(self.legacy)), patch.object(server, "_history_store", None):
+            # Three consecutive polls 30s apart for the same training job -> merged into 1 session with peak_mem_mb=21500
+            server.record_history([make_host(14000, 30)], timestamp=t0)
+            server.record_history([make_host(21500, 60)], timestamp=t0 + 30)
+            server.record_history([make_host(19000, 90)], timestamp=t0 + 60)
+
+            # Simulate PID 43210 reused later by a different script -> splits into a 2nd session
+            server.record_history([make_host(8000, 5, cmd="python eval_bench.py")], timestamp=t0 + 120)
+
+            client = server.app.test_client()
+            resp = client.get("/api/history", query_string={"host": "gpu-srv", "range": "3d"})
+            self.assertEqual(resp.status_code, 200)
+            body = resp.get_json()
+
+            self.assertEqual(body["range"], "3d")
+            self.assertEqual(len(body["points"]), 4)
+            latest_pt = body["points"][-1]
+            self.assertEqual(latest_pt["gpu_power_w"], {"0": 330.5})
+            self.assertEqual(latest_pt["gpu_fan_pct"], {"0": 68.0})
+            self.assertEqual(latest_pt["gpu_users"]["0"][0]["u"], "alice")
+            self.assertEqual(latest_pt["gpu_users"]["0"][0]["c"], "eval_bench.py")
+
+            sessions = body["sessions"]
+            self.assertEqual(len(sessions), 2)
+            # Ordered newest first: eval_bench.py then train_sft.py
+            self.assertIn("eval_bench.py", sessions[0]["command"])
+            self.assertIn("train_sft.py", sessions[1]["command"])
+            self.assertEqual(sessions[1]["peak_mem_mb"], 21500.0)
+            self.assertEqual(sessions[1]["last_mem_mb"], 19000.0)
+
 
 if __name__ == "__main__":
     unittest.main()
