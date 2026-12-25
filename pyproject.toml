@@ -34,6 +34,9 @@ gnvitop = "gnvitop.cli:main"
 [tool.setuptools.packages.find]
 include = ["gnvitop*"]
 
+[tool.setuptools.package-data]
+gnvitop = ["static/*", "static/**/*"]
+
 [project.urls]
 Homepage = "https://github.com/cangjun123/gnvitop"
 Repository = "https://github.com/cangjun123/gnvitop"

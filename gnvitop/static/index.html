@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>gnvitop — {{GNVITOP_HOST_INFO}}</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%23a78bfa'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='4' y='4' width='56' height='56' rx='16' fill='url(%23g)'/%3E%3Cpath d='M12 34 L22 34 L27 18 L33 46 L38 28 L43 34 L52 34' fill='none' stroke='white' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<script>
+  try {
+    if (localStorage.getItem('gnvitop-theme') === 'light') {
+      document.documentElement.classList.add('theme-light');
+    }
+  } catch (e) {}
+</script>
+<link rel="stylesheet" href="/static/styles.css?v={{GNVITOP_ASSET_VER}}">
+</head>
+<body>
+
+<div class="header">
+  <h1>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="30" height="30" style="vertical-align: middle;">
+      <defs>
+        <linearGradient id="logo-grad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#38bdf8"/>
+          <stop offset="100%" stop-color="#a78bfa"/>
+        </linearGradient>
+      </defs>
+      <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#logo-grad)"/>
+      <path d="M12 34 L22 34 L27 18 L33 46 L38 28 L43 34 L52 34" fill="none" stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>gnvitop</span>
+    <span class="header-host-sub">{{GNVITOP_HOST_INFO}}</span>
+  </h1>
+  <div class="header-right">
+    <span class="status-text" id="update-time"></span>
+    <div class="theme-toggle" data-tip="切换深色 / 浅色外观">
+      <button onclick="setTheme('dark')" id="theme-dark">深色</button>
+      <button onclick="setTheme('light')" id="theme-light">浅色</button>
+    </div>
+    <div class="mode-toggle">
+      <button onclick="setMode('compact')" id="mode-compact" data-tip="紧凑视图">紧凑</button>
+      <button onclick="setMode('normal')" id="mode-normal" data-tip="完整视图">展开</button>
+    </div>
+    <button class="btn-header" id="btn-cluster-report" onclick="openClusterReport()" data-tip="查看全集群总体算力/功耗走势、各主机利用率对比与跨集群用户总卡时排行榜">
+      <span>&#128202; 集群报表</span>
+    </button>
+    <button class="btn-header" id="btn-events-timeline" onclick="openEventsTimeline()" data-tip="回溯最近 7 天服务器离线/恢复、训练疑似卡死、显卡空闲释放与磁盘告警事件">
+      <span>&#128220; 事件动态</span>
+      <span class="unread-badge" id="events-unread-badge" style="display:none">0</span>
+    </button>
+    <button class="btn-header btn-agent-studio" onclick="openManager('agent')" data-tip="按任务勾选可用机器与显卡，生成并导出给 Agent 的集群调度提示词">
+      <span>&#129302; Agent 提示词</span>
+    </button>
+    <button class="btn-header btn-refresh" id="btn-refresh" onclick="refresh()">&#8635; 刷新</button>
+    <button class="btn-header" id="settings-button" onclick="openManager('servers')" data-tip="打开管理中心：维护服务器、网段代理、Webhook/ntfy 通知与界面选项">
+      <span>&#9881; 管理中心</span>
+    </button>
+  </div>
+</div>
+
+<div class="summary-bar" id="summary-bar"></div>
+
+<div class="filter-bar" id="filter-bar">
+  <div class="zone-pills" id="zone-filter-pills"></div>
+  <div class="filter-right">
+    <input class="search-input" id="host-search-input" placeholder="搜索主机 / IP / 网段 / 占用用户…" oninput="setHostSearch(this.value)">
+    <button class="btn-tiny" onclick="collapseAllHosts(false)" data-tip="展开全部主机卡片">全展开</button>
+    <button class="btn-tiny" onclick="collapseAllHosts(true)" data-tip="折叠全部主机卡片">全折叠</button>
+  </div>
+</div>
+
+<div id="content">
+  <div class="loading"><div class="spinner"></div><br>正在连接主机…</div>
+</div>
+
+<!-- ── Wide Management Center Modal ── -->
+<div class="manager-overlay" id="manager-overlay" onmousedown="overlayMouseDown(event)" onclick="closeManagerOnBackdrop(event)">
+  <div class="manager-modal" role="dialog" aria-modal="true" aria-labelledby="manager-title" onclick="event.stopPropagation()">
+    <div class="manager-topbar">
+      <div class="manager-brand">
+        <div>
+          <div class="manager-title" id="manager-title">集群管理与 Agent 工作台</div>
+          <div class="manager-subtitle" id="manager-status-msg">管理远程服务器、网络借道关系、Agent 选卡提示词与 ntfy 推送通知</div>
+        </div>
+        <span class="dirty-badge" id="dirty-badge">有未保存的更改</span>
+      </div>
+      <div class="manager-top-actions">
+        <button class="btn-secondary" id="btn-discard-changes" style="display:none" onclick="discardConfigChanges()">放弃修改</button>
+        <button class="btn-primary" id="btn-save-all" onclick="saveAllConfigs()">&#128190; 保存全部设置</button>
+        <button class="btn-secondary" onclick="closeManager()" aria-label="关闭">&times; 关闭</button>
+      </div>
+    </div>
+
+    <div class="manager-body">
+      <nav class="manager-nav">
+        <button class="nav-tab active" data-tab="servers" onclick="switchManagerTab('servers')">&#128421; 服务器管理</button>
+        <button class="nav-tab" data-tab="mesh" onclick="switchManagerTab('mesh')">&#128273; 免密互通</button>
+        <button class="nav-tab" data-tab="agent" onclick="switchManagerTab('agent')">&#129302; Agent 提示词</button>
+        <button class="nav-tab" data-tab="notify" onclick="switchManagerTab('notify')">&#128276; 通知 / ntfy</button>
+        <button class="nav-tab" data-tab="general" onclick="switchManagerTab('general')">&#127912; 界面与备份</button>
+      </nav>
+
+      <!-- Tab 1: Servers Master-Detail -->
+      <section class="manager-pane active" id="pane-servers">
+        <div class="servers-sidebar">
+          <div class="servers-sidebar-head">
+            <div class="servers-sidebar-btns">
+              <button class="btn-primary" style="flex:1;padding:6px 8px;font-size:12px" onclick="openQuickSshModal()" data-tip="粘贴 AutoDL / 云平台的一行 ssh 命令与密码，3 秒添加服务器">&#9889; 粘贴命令</button>
+              <button class="btn-secondary" style="padding:6px 8px;font-size:12px" onclick="addServerConfig()">+ 手动</button>
+              <button class="btn-secondary" style="padding:6px 8px;font-size:12px" onclick="importSshConfig(false)" data-tip="从 ~/.ssh/config 增量导入服务器">导入SSH</button>
+            </div>
+            <input class="f-input" id="srv-list-search" placeholder="筛选服务器名称 / IP / 网段…" oninput="renderServerSidebar()">
+          </div>
+          <div class="servers-list-scroll" id="srv-sidebar-list"></div>
+        </div>
+        <div class="servers-detail" id="srv-detail-pane"></div>
+      </section>
+
+      <!-- Tab 1.5: SSH Passwordless Mesh Matrix -->
+      <section class="manager-pane" id="pane-mesh">
+        <div class="single-scroll-pane">
+          <div style="max-width:1020px" id="mesh-pane-content"></div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Agent Prompt Studio -->
+      <section class="manager-pane" id="pane-agent">
+        <div class="agent-layout">
+          <div class="agent-preset-bar">
+            <div class="preset-left">
+              <span style="font-size:12.5px;font-weight:600;color:var(--text-muted)">当前任务方案：</span>
+              <select class="f-select" style="width:200px" id="agent-preset-select" onchange="selectAgentPreset(this.value)"></select>
+              <button class="btn-secondary" onclick="createAgentPreset()">+ 新建任务预设</button>
+              <button class="btn-secondary" id="btn-rename-preset" onclick="renameAgentPreset()">重命名</button>
+              <button class="btn-secondary btn-danger" id="btn-delete-preset" onclick="deleteAgentPreset()">删除预设</button>
+            </div>
+            <div class="preset-right">
+              <button class="btn-secondary" onclick="pickOnlyIdleGpusAll()" data-tip="把所有已启用机器的可用卡快速设为当前物理空闲的 GPU">&#9889; 一键仅勾选当前空闲卡</button>
+              <button class="btn-secondary" onclick="resetPresetAllGpus()" data-tip="恢复当前预设下所有机器为全部卡可用">全选所有卡</button>
+            </div>
+          </div>
+
+          <div class="agent-split">
+            <div class="agent-config-col" id="agent-config-col"></div>
+            <div class="agent-preview-col">
+              <div class="preview-head">
+                <span style="font-size:12.5px;font-weight:700;color:var(--text-strong)">生成的提示词预览 (Markdown)</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="btn-secondary" onclick="copyAgentPrompt()">&#128203; 复制提示词</button>
+                  <button class="btn-secondary" onclick="downloadAgentPrompt()">&#11015; 下载 .md</button>
+                  <button class="btn-primary" style="padding:6px 11px;font-size:12px" onclick="saveAndExportPromptNow()">&#128190; 保存并写入本地文件</button>
+                </div>
+              </div>
+              <pre class="preview-code" id="agent-prompt-preview">正在生成提示词预览…</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Webhook / ntfy Notifications -->
+      <section class="manager-pane" id="pane-notify">
+        <div class="single-scroll-pane">
+          <div class="pane-inner" id="notify-pane-content"></div>
+        </div>
+      </section>
+
+      <!-- Tab 4: General & Config Backup -->
+      <section class="manager-pane" id="pane-general">
+        <div class="single-scroll-pane">
+          <div class="pane-inner" id="general-pane-content"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<input class="hidden-file-input" id="config-import-file" type="file" accept="application/json,.json" onchange="importConfigFile(this.files[0]); this.value='';">
+<datalist id="zones-datalist"></datalist>
+
+<!-- ── Machine History Analysis Center Modal ── -->
+<div class="history-overlay" id="history-overlay" onmousedown="overlayMouseDown(event)" onclick="closeHistoryOnBackdrop(event)">
+  <div class="history-modal" onclick="event.stopPropagation()">
+    <div class="history-head">
+      <div class="history-head-left">
+        <button class="btn-tiny" onclick="stepHistoryHost(-1)" title="上一台主机">&#9664;</button>
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="history-title" id="history-title">历史监控中心</span>
+            <select class="history-host-Select" id="history-host-select" onchange="if(this.value) openHistory(this.value)"></select>
+            <button class="btn-tiny" onclick="closeHistory(); openClusterReport();" title="切换到全集群汇总报表">&#127760; 全集群总览</button>
+          </div>
+          <div class="history-subtitle" id="history-subtitle">采样数据保留 7 天。</div>
+        </div>
+        <button class="btn-tiny" onclick="stepHistoryHost(1)" title="下一台主机">&#9654;</button>
+      </div>
+      <div class="history-head-right">
+        <div class="history-controls">
+          <button class="history-range active" data-range="1h" onclick="setHistoryRange('1h')">1 小时</button>
+          <button class="history-range" data-range="6h" onclick="setHistoryRange('6h')">6 小时</button>
+          <button class="history-range" data-range="24h" onclick="setHistoryRange('24h')">24 小时</button>
+          <button class="history-range" data-range="3d" onclick="setHistoryRange('3d')">3 天</button>
+          <button class="history-range" data-range="7d" onclick="setHistoryRange('7d')">7 天</button>
+          <button class="btn-tiny" onclick="if(historyHost) loadHistory(historyHost)" title="刷新历史数据">&#8635; 刷新</button>
+        </div>
+        <button class="history-close" onclick="closeHistory()" aria-label="关闭历史">&times;</button>
+      </div>
+    </div>
+    <div class="history-chart" id="history-chart">
+      <div class="history-empty">请选择一台主机查看历史。</div>
+    </div>
+  </div>
+</div>
+
+<!-- ── Cluster-Wide Analytics & Leaderboard Modal ── -->
+<div class="history-overlay" id="cluster-overlay" onmousedown="overlayMouseDown(event)" onclick="if(_overlayMouseDown && event.target.id==='cluster-overlay'){ closeClusterReport(); _overlayMouseDown=false; }">
+  <div class="history-modal" onclick="event.stopPropagation()">
+    <div class="history-head">
+      <div class="history-head-left">
+        <div>
+          <div class="history-title">&#128202; 全集群历史总览与用户卡时报表</div>
+          <div class="history-subtitle" id="cluster-subtitle">跨全部受管主机汇总算力、显存、总功耗与各用户累计卡时排行（保留 7 天）</div>
+        </div>
+      </div>
+      <div class="history-head-right">
+        <div class="history-controls">
+          <button class="history-range cluster-range" data-range="1h" onclick="setClusterRange('1h')">1 小时</button>
+          <button class="history-range cluster-range" data-range="6h" onclick="setClusterRange('6h')">6 小时</button>
+          <button class="history-range cluster-range active" data-range="24h" onclick="setClusterRange('24h')">24 小时</button>
+          <button class="history-range cluster-range" data-range="3d" onclick="setClusterRange('3d')">3 天</button>
+          <button class="history-range cluster-range" data-range="7d" onclick="setClusterRange('7d')">7 天</button>
+          <button class="btn-tiny" onclick="loadClusterReport()" title="刷新集群汇总">&#8635; 刷新</button>
+        </div>
+        <button class="history-close" onclick="closeClusterReport()" aria-label="关闭集群报表">&times;</button>
+      </div>
+    </div>
+    <div class="history-chart" id="cluster-chart">
+      <div class="history-empty">正在加载全集群汇总数据…</div>
+    </div>
+  </div>
+</div>
+
+<!-- ── Alert & Status Event Timeline Modal ── -->
+<div class="history-overlay" id="events-overlay" onmousedown="overlayMouseDown(event)" onclick="if(_overlayMouseDown && event.target.id==='events-overlay'){ closeEventsTimeline(); _overlayMouseDown=false; }">
+  <div class="history-modal" style="width:min(960px, 96vw)" onclick="event.stopPropagation()">
+    <div class="history-head">
+      <div class="history-head-left">
+        <div>
+          <div class="history-title">&#128220; 集群告警与状态事件时间线</div>
+          <div class="history-subtitle" id="events-subtitle">24 小时后台自动记录离线恢复、疑似卡死、空闲释放、空间/到期预警与 Agent 通知</div>
+        </div>
+      </div>
+      <div class="history-head-right">
+        <div class="history-controls">
+          <button class="history-range events-range" data-range="24h" onclick="setEventsRange('24h')">24 小时</button>
+          <button class="history-range events-range active" data-range="7d" onclick="setEventsRange('7d')">7 天</button>
+          <button class="btn-tiny" onclick="loadEventsTimeline()" title="刷新事件列表">&#8635; 刷新</button>
+          <button class="btn-tiny btn-danger" onclick="clearAllEventsConfirm()" title="清空事件历史">清空记录</button>
+        </div>
+        <button class="history-close" onclick="closeEventsTimeline()" aria-label="关闭事件时间线">&times;</button>
+      </div>
+    </div>
+    <div class="history-chart" id="events-body">
+      <div class="history-empty">正在加载事件时间线…</div>
+    </div>
+  </div>
+</div>
+
+<!-- ── Mobile / Desktop Tap-to-Inspect Process Detail Sheet ── -->
+<div class="ui-dialog-overlay" id="proc-detail-overlay" onclick="if(event.target.id==='proc-detail-overlay') closeProcessDetailSheet()">
+  <div class="ui-dialog-box proc-detail-sheet" style="width:min(580px, 96vw)" onclick="event.stopPropagation()">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <div class="ui-dialog-title" id="proc-detail-title" style="margin:0">进程占用详情</div>
+      <button class="history-close" onclick="closeProcessDetailSheet()" aria-label="关闭">&times;</button>
+    </div>
+    <div id="proc-detail-body" class="proc-detail-body"></div>
+  </div>
+</div>
+
+<!-- Quick Paste SSH Command Modal -->
+<div class="ui-dialog-overlay" id="quick-ssh-overlay" onclick="if(event.target.id==='quick-ssh-overlay') closeQuickSshModal()">
+  <div class="ui-dialog-box" style="width:min(540px, 95vw)" onclick="event.stopPropagation()">
+    <div class="ui-dialog-title">&#9889; 粘贴 SSH 命令快速添加服务器</div>
+    <div style="display:grid;gap:11px">
+      <div class="field">
+        <label>粘贴 SSH 登录指令（如 AutoDL / 矩池云 / 云主机连接命令）</label>
+        <input class="f-input" id="qssh-cmd" placeholder="例如：ssh -p 42819 root@connect.westb.seetacloud.com" oninput="onQuickSshInput(this.value)">
+        <span class="field-hint" id="qssh-parsed-hint">支持自动识别 -p 端口、user@host、-i 私钥路径与 -J 跳板机</span>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>服务器别名 (Alias)</label>
+          <input class="f-input" id="qssh-alias" placeholder="自动生成，可修改">
+        </div>
+        <div class="field">
+          <label>所属网段 / 分组</label>
+          <input class="f-input" list="zones-datalist" id="qssh-zone" value="临时租用" placeholder="临时租用 / 网段A">
+        </div>
+      </div>
+      <div class="field">
+        <label>SSH 登录密码（选填，免密机器留空）</label>
+        <input class="f-input" type="password" id="qssh-password" placeholder="粘贴平台提供的登录密码">
+      </div>
+      <div class="field">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">
+          <label class="toggle-switch">
+            <input type="checkbox" id="qssh-ephemeral" checked>
+            <span class="toggle-knob"></span>
+            <span class="toggle-label">标记为临时租用机</span>
+          </label>
+          <div style="display:flex;gap:5px;flex-wrap:wrap">
+            <button type="button" class="btn-tiny" onclick="setQuickSshDurationHours(12)">+12h</button>
+            <button type="button" class="btn-tiny" onclick="setQuickSshDurationHours(24)">+24h</button>
+            <button type="button" class="btn-tiny" onclick="setQuickSshDurationHours(72)">+3天</button>
+            <button type="button" class="btn-tiny" onclick="setQuickSshDurationHours(168)">+7天</button>
+            <button type="button" class="btn-tiny" onclick="document.getElementById('qssh-expires').value=''">不限</button>
+          </div>
+        </div>
+        <input class="f-input" type="datetime-local" id="qssh-expires" style="margin-top:4px">
+      </div>
+    </div>
+    <div class="ui-dialog-actions">
+      <button type="button" class="btn-secondary" onclick="closeQuickSshModal()">取消</button>
+      <button type="button" class="btn-primary" onclick="submitQuickSshAdd()">添加并立即连接</button>
+    </div>
+  </div>
+</div>
+
+<div class="ui-dialog-overlay" id="ui-dialog-overlay">
+  <div class="ui-dialog-box" onclick="event.stopPropagation()">
+    <div class="ui-dialog-title" id="ui-dialog-message"></div>
+    <input class="f-input" id="ui-dialog-input" style="display:none;margin-top:4px" autocomplete="off">
+    <div class="ui-dialog-actions">
+      <button type="button" class="btn-secondary" id="ui-dialog-cancel">取消</button>
+      <button type="button" class="btn-primary" id="ui-dialog-ok">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="ui-toast"></div>
+
+<script src="/static/core.js?v={{GNVITOP_ASSET_VER}}"></script>
+<script src="/static/manager.js?v={{GNVITOP_ASSET_VER}}"></script>
+<script src="/static/cluster.js?v={{GNVITOP_ASSET_VER}}"></script>
+<script src="/static/history.js?v={{GNVITOP_ASSET_VER}}"></script>
+<script src="/static/cards.js?v={{GNVITOP_ASSET_VER}}"></script>
+</body>
+</html>

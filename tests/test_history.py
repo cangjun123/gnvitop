@@ -8,6 +8,10 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+from tests.test_cluster_and_notify import _ensure_optional_test_deps
+
+_ensure_optional_test_deps()
+
 from gnvitop import server
 from gnvitop.history import HistoryStore
 

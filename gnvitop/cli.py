@@ -205,10 +205,15 @@ def main():
         print(f"gnvitop {__version__}")
         return
 
+    if args.ssh_config:
+        from . import server
+        server.SSH_CONFIG_PATH = args.ssh_config
+
     # Send push notification via configured ntfy/webhook and exit
     if args.notify:
         import sys
-        from .server import load_config_payload
+        import time as _time
+        from .server import load_config_payload, record_event_log
         from .notifier import send_notification
         cfg = load_config_payload()
         wh = cfg.get("webhook_config") or {}
@@ -216,7 +221,20 @@ def main():
             title, message = "gnvitop 通知", args.notify[0]
         else:
             title, message = args.notify[0], " ".join(args.notify[1:])
-        ok, detail = send_notification(wh, title=title, message=message, event_type="cli", host=socket.gethostname())
+        host_name = socket.gethostname()
+        ok, detail = send_notification(wh, title=title, message=message, event_type="cli", host=host_name)
+        try:
+            record_event_log([{
+                "timestamp": _time.time(),
+                "event_type": "cli",
+                "alias": host_name,
+                "severity": "info",
+                "title": title,
+                "message": message,
+                "pushed": bool(ok),
+            }])
+        except Exception:
+            pass
         if ok:
             print(f"通知已发送: {detail}")
             return

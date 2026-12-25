@@ -151,6 +151,38 @@ def send_notification(
         return False, f"{type(e).__name__}: {e}"
 
 
+_EVENT_SEVERITY_MAP = {
+    "host_offline": "critical",
+    "gpu_hang": "warning",
+    "disk_low": "warning",
+    "gpu_overheat": "warning",
+    "ephemeral_expiring": "warning",
+    "host_recover": "success",
+    "gpu_idle": "info",
+    "agent": "info",
+    "cli": "info",
+    "manual": "info",
+    "test": "info",
+}
+
+
+def severity_for_event(event_type, priority=3):
+    """Map an alert/status event_type (and optional ntfy priority) to UI severity."""
+    ev_key = str(event_type or "").strip()
+    mapped = _EVENT_SEVERITY_MAP.get(ev_key)
+    if mapped is not None:
+        return mapped
+    try:
+        prio = int(priority if priority is not None else 3)
+    except (TypeError, ValueError):
+        prio = 3
+    if prio >= 5:
+        return "critical"
+    if prio == 4:
+        return "warning"
+    return "info"
+
+
 def _is_gpu_physically_free(gpu):
     util = gpu.get("gpu_utilization_pct")
     total_mb = gpu.get("memory_total_mb") or 0
@@ -166,9 +198,10 @@ def _is_gpu_physically_free(gpu):
 class NotificationMonitor:
     """Stateful background evaluator with streak confirmation & cooldown."""
 
-    def __init__(self, sender=send_notification):
+    def __init__(self, sender=send_notification, event_recorder=None):
         self._lock = threading.Lock()
         self._sender = sender
+        self._event_recorder = event_recorder
         self._cooldown_until = {}      # key -> epoch_ts
         self._offline_streaks = {}     # alias -> consecutive error count
         self._notified_offline = set() # aliases currently in alerted-offline state
@@ -178,6 +211,9 @@ class NotificationMonitor:
         self._overheat_streaks = {}    # (alias, idx) -> consecutive overheat count
         self._hang_since = {}          # (alias, idx) -> epoch_ts when >=1GB proc + 0% util began
         self._expiring_sent = set()    # (alias, expires_at, bucket)
+
+    def set_event_recorder(self, recorder_fn):
+        self._event_recorder = recorder_fn
 
     def reset(self):
         with self._lock:
@@ -201,7 +237,9 @@ class NotificationMonitor:
     def evaluate(self, host_results, config_payload, now_ts=None):
         """Inspect fresh host telemetry and fire configured notifications."""
         wh = (config_payload or {}).get("webhook_config") or {}
-        if not wh.get("enabled"):
+        push_enabled = bool(wh.get("enabled"))
+        recorder = self._event_recorder
+        if not push_enabled and recorder is None:
             return []
 
         now = time.time() if now_ts is None else now_ts
@@ -215,7 +253,7 @@ class NotificationMonitor:
         local_agent = (((config_payload or {}).get("agent_config") or {}).get("local_agent") or {})
         watched_set = set(ev.get("watched_hosts") or [])
 
-        to_send = []  # list of (title, message, event_type, alias, priority, tags)
+        candidates = []  # list of (title, message, event_type, alias, priority, tags, should_push)
 
         with self._lock:
             for h in (host_results or []):
@@ -230,31 +268,37 @@ class NotificationMonitor:
                 if status == "error":
                     streak = self._offline_streaks.get(alias, 0) + 1
                     self._offline_streaks[alias] = streak
-                    if ev.get("host_offline", True) and streak >= confirm_n and alias not in self._notified_offline:
+                    want_offline_push = push_enabled and bool(ev.get("host_offline", True))
+                    want_offline_record = recorder is not None
+                    if (want_offline_push or want_offline_record) and streak >= confirm_n and alias not in self._notified_offline:
                         if self._can_fire(f"offline:{alias}", now, cooldown_secs):
                             self._notified_offline.add(alias)
                             err = h.get("error") or "连接失败"
-                            to_send.append((
+                            candidates.append((
                                 f"服务器离线告警 — {alias}",
                                 f"主机 {alias} ({h.get('hostname') or alias}) 连续 {streak} 次探测失败：{err}",
                                 "host_offline",
                                 alias,
                                 4,
                                 "warning,rotating_light",
+                                want_offline_push,
                             ))
                     continue
                 else:
                     was_alerted_offline = alias in self._notified_offline
                     self._offline_streaks[alias] = 0
                     self._notified_offline.discard(alias)
-                    if was_alerted_offline and ev.get("host_recover", True):
-                        to_send.append((
+                    want_recover_push = push_enabled and bool(ev.get("host_recover", True))
+                    want_recover_record = recorder is not None
+                    if was_alerted_offline and (want_recover_push or want_recover_record):
+                        candidates.append((
                             f"服务器恢复在线 — {alias}",
                             f"主机 {alias} 已恢复正常连接。",
                             "host_recover",
                             alias,
                             3,
                             "white_check_mark",
+                            want_recover_push,
                         ))
 
                 # 2. GPU idle transition & overheat check
@@ -286,24 +330,35 @@ class NotificationMonitor:
                                     or (allowed_gpus is None)
                                     or (idx in allowed_gpus)
                                 )
-                                if ev.get("gpu_idle", True) and watch_ok and allowed_ok:
+                                want_idle_push = push_enabled and bool(ev.get("gpu_idle", True)) and watch_ok and allowed_ok
+                                want_idle_record = (recorder is not None) and allowed_ok
+                                if want_idle_push or want_idle_record:
                                     if self._can_fire(f"gpu_idle:{alias}:{idx}", now, min(cooldown_secs, 300.0)):
                                         free_gb = max(0.0, (gpu.get("memory_free_mb") or 0) / 1024.0)
                                         newly_idle_gpus.append(f"GPU {idx} ({gpu.get('name')}, 空闲 {free_gb:.1f}GB)")
 
                     # Overheat check
                     temp_c = gpu.get("temperature_c")
-                    if ev.get("gpu_overheat") and isinstance(temp_c, (int, float)) and temp_c >= float(ev.get("gpu_overheat_c") or 85.0):
+                    overheat_threshold = float(ev.get("gpu_overheat_c") or 85.0)
+                    want_overheat_push = push_enabled and bool(ev.get("gpu_overheat"))
+                    want_overheat_record = recorder is not None
+                    if (
+                        (want_overheat_push or want_overheat_record)
+                        and isinstance(temp_c, (int, float))
+                        and not isinstance(temp_c, bool)
+                        and temp_c >= overheat_threshold
+                    ):
                         t_streak = self._overheat_streaks.get(gkey, 0) + 1
                         self._overheat_streaks[gkey] = t_streak
                         if t_streak >= confirm_n and self._can_fire(f"overheat:{alias}:{idx}", now, cooldown_secs):
-                            to_send.append((
+                            candidates.append((
                                 f"GPU 高温预警 — {alias}",
                                 f"{alias} 的 GPU {idx} ({gpu.get('name')}) 当前温度达 {temp_c}°C！",
                                 "gpu_overheat",
                                 alias,
                                 4,
                                 "fire,warning",
+                                want_overheat_push,
                             ))
                     else:
                         self._overheat_streaks[gkey] = 0
@@ -317,13 +372,15 @@ class NotificationMonitor:
                         started = self._hang_since.setdefault(gkey, now)
                         stalled_secs = max(int(gpu.get("stalled_seconds") or 0), int(now - started))
                         hang_mins = float(ev.get("gpu_hang_minutes") if ev.get("gpu_hang_minutes") is not None else 20.0)
-                        if ev.get("gpu_hang", True) and stalled_secs >= hang_mins * 60:
+                        want_hang_push = push_enabled and bool(ev.get("gpu_hang", True))
+                        want_hang_record = recorder is not None
+                        if (want_hang_push or want_hang_record) and stalled_secs >= hang_mins * 60:
                             if self._can_fire(f"gpu_hang:{alias}:{idx}", now, cooldown_secs):
                                 proc_desc = "；".join(
                                     f"{p.get('user', '?')}(PID {p.get('pid')}: {(p.get('command') or 'python')[:70]})"
                                     for p in procs[:3]
                                 )
-                                to_send.append((
+                                candidates.append((
                                     f"训练疑似卡死预警 — {alias}",
                                     f"{alias} 的 GPU {idx} ({gpu.get('name')}) 显存占用 {used_mb / 1024:.1f} GB，"
                                     f"但 GPU 利用率已连续 {stalled_secs // 60} 分钟为 0%！\n涉及进程：{proc_desc}",
@@ -331,23 +388,28 @@ class NotificationMonitor:
                                     alias,
                                     4,
                                     "warning,hourglass",
+                                    want_hang_push,
                                 ))
                     else:
                         self._hang_since.pop(gkey, None)
 
                 if newly_idle_gpus:
-                    to_send.append((
+                    should_push_idle = push_enabled and bool(ev.get("gpu_idle", True)) and watch_ok
+                    candidates.append((
                         f"GPU 空闲释放 — {alias}",
                         f"主机 {alias} 释放了 {len(newly_idle_gpus)} 张可用显卡：\n" + "\n".join(f"• {item}" for item in newly_idle_gpus),
                         "gpu_idle",
                         alias,
                         3,
                         "tada,computer",
+                        should_push_idle,
                     ))
 
                 # 3. Disk low warning
                 disk = (h.get("system") or {}).get("disk")
-                if ev.get("disk_low", True) and isinstance(disk, dict) and disk.get("total_bytes"):
+                want_disk_push = push_enabled and bool(ev.get("disk_low", True))
+                want_disk_record = recorder is not None
+                if (want_disk_push or want_disk_record) and isinstance(disk, dict) and disk.get("total_bytes"):
                     free_gb = (disk.get("free_bytes") or 0) / (1024 ** 3)
                     threshold_gb = float(ev.get("disk_low_gb") or 20.0)
                     if free_gb < threshold_gb:
@@ -355,20 +417,23 @@ class NotificationMonitor:
                         self._disk_low_streaks[alias] = d_streak
                         if d_streak >= confirm_n and self._can_fire(f"disk_low:{alias}", now, cooldown_secs):
                             mount = disk.get("path") or disk.get("mount") or "~"
-                            to_send.append((
+                            candidates.append((
                                 f"磁盘空间不足 — {alias}",
                                 f"主机 {alias} 路径 {mount} 剩余空间仅 {free_gb:.1f} GB（低于阈值 {threshold_gb:.0f} GB），请及时清理避免保存权重失败。",
                                 "disk_low",
                                 alias,
                                 4,
                                 "floppy_disk,warning",
+                                want_disk_push,
                             ))
                     else:
                         self._disk_low_streaks[alias] = 0
 
                 # 4. Ephemeral host expiry warning
                 expires_at = cfg_h.get("expires_at") or h.get("expires_at")
-                if ev.get("ephemeral_expiring", True) and (cfg_h.get("is_ephemeral") or expires_at):
+                want_eph_push = push_enabled and bool(ev.get("ephemeral_expiring", True))
+                want_eph_record = recorder is not None
+                if (want_eph_push or want_eph_record) and (cfg_h.get("is_ephemeral") or expires_at):
                     exp_ts = parse_iso_datetime(expires_at)
                     if exp_ts is not None:
                         rem_h = (exp_ts - now) / 3600.0
@@ -381,21 +446,43 @@ class NotificationMonitor:
                         if bucket and (alias, expires_at, bucket) not in self._expiring_sent:
                             self._expiring_sent.add((alias, expires_at, bucket))
                             dt_str = datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d %H:%M")
-                            to_send.append((
+                            candidates.append((
                                 f"临时服务器即将到期 — {alias}",
                                 f"临时租用主机 {alias} 将于 {dt_str} 到期（剩余约 {rem_h * 60:.0f} 分钟），请尽快上传训练权重并回收日志！",
                                 "ephemeral_expiring",
                                 alias,
                                 4 if bucket == "30m" else 3,
                                 "hourglass_flowing_sand,warning",
+                                want_eph_push,
                             ))
 
         sent_events = []
-        for title, message, event_type, alias, prio, tags in to_send:
-            ok, detail = self._sender(
-                wh, title=title, message=message, event_type=event_type, host=alias, priority=prio, tags=tags
-            )
-            sent_events.append({"event": event_type, "host": alias, "ok": ok, "detail": detail})
+        records_to_store = []
+        for title, message, event_type, alias, prio, tags, should_push in candidates:
+            pushed_ok = False
+            if should_push:
+                ok, detail = self._sender(
+                    wh, title=title, message=message, event_type=event_type, host=alias, priority=prio, tags=tags
+                )
+                pushed_ok = bool(ok)
+                sent_events.append({"event": event_type, "host": alias, "ok": ok, "detail": detail})
+            if recorder is not None:
+                records_to_store.append({
+                    "timestamp": now,
+                    "event_type": event_type,
+                    "alias": alias,
+                    "severity": severity_for_event(event_type, prio),
+                    "title": title,
+                    "message": message,
+                    "pushed": 1 if pushed_ok else 0,
+                })
+
+        if recorder is not None and records_to_store:
+            try:
+                recorder(records_to_store)
+            except Exception:
+                pass
+
         return sent_events
 
 

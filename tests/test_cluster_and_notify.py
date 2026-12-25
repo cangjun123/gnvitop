@@ -19,21 +19,37 @@ def _ensure_optional_test_deps():
         flask_mod = types.ModuleType("flask")
 
         class _DummyResponse:
+            direct_passthrough = False
+
             def __init__(self, data=b"", status=200, mimetype=None, headers=None):
                 self.status_code = status
                 self.mimetype = mimetype
-                self.headers = headers or {}
+                self.headers = dict(headers or {})
+                self._data = data.encode("utf-8") if isinstance(data, str) else data
+
+            @property
+            def data(self):
+                return self._data
+
+            def get_data(self, as_text=False):
+                return self._data.decode("utf-8") if as_text else self._data
+
+            def set_data(self, data):
                 self._data = data.encode("utf-8") if isinstance(data, str) else data
 
             def get_json(self):
                 return json.loads(self._data.decode("utf-8"))
 
-        _req_state = {"args": {}, "json": None}
+        _req_state = {"args": {}, "json": None, "headers": {}}
 
         class _DummyReq:
             @property
             def args(self):
                 return _req_state["args"]
+
+            @property
+            def headers(self):
+                return _req_state["headers"]
 
             def get_json(self, silent=False):
                 return _req_state["json"]
@@ -42,7 +58,12 @@ def _ensure_optional_test_deps():
             def __init__(self, app):
                 self.app = app
 
-            def _call(self, method, url, query_string=None, json_body=None):
+            def _finalize(self, resp):
+                for hook in self.app._after_request_fns:
+                    resp = hook(resp) or resp
+                return resp
+
+            def _call(self, method, url, query_string=None, json_body=None, headers=None):
                 parsed = _up.urlsplit(url)
                 path = parsed.path
                 args = {k: v[0] for k, v in _up.parse_qs(parsed.query).items()}
@@ -50,26 +71,35 @@ def _ensure_optional_test_deps():
                     args.update({k: str(v) for k, v in query_string.items()})
                 _req_state["args"] = args
                 _req_state["json"] = json_body
+                _req_state["headers"] = dict(headers or {})
                 entry = self.app.routes.get((path, method))
+                kwargs = {}
+                if not entry and path.startswith("/static/"):
+                    entry = self.app.routes.get(("/static/<path:filename>", method))
+                    kwargs = {"filename": path[len("/static/"):]}
+                elif not entry and path.startswith("/api/refresh/"):
+                    entry = self.app.routes.get(("/api/refresh/<path:alias>", method))
+                    kwargs = {"alias": path[len("/api/refresh/"):]}
                 if not entry:
-                    return _DummyResponse(b"{}", status=404)
-                res = entry()
+                    return self._finalize(_DummyResponse(b"{}", status=404))
+                res = entry(**kwargs)
                 if isinstance(res, tuple):
                     resp_obj, code = res
                     resp_obj.status_code = code
-                    return resp_obj
-                return res
+                    return self._finalize(resp_obj)
+                return self._finalize(res)
 
-            def get(self, url, query_string=None):
-                return self._call("GET", url, query_string=query_string)
+            def get(self, url, query_string=None, headers=None):
+                return self._call("GET", url, query_string=query_string, headers=headers)
 
-            def post(self, url, json=None):
-                return self._call("POST", url, json_body=json)
+            def post(self, url, json=None, headers=None):
+                return self._call("POST", url, json_body=json, headers=headers)
 
         class _DummyFlask:
-            def __init__(self, name):
+            def __init__(self, name, **kwargs):
                 self.name = name
                 self.routes = {}
+                self._after_request_fns = []
                 self.logger = types.SimpleNamespace(exception=lambda *a, **kw: None)
 
             def route(self, rule, methods=None):
@@ -78,6 +108,10 @@ def _ensure_optional_test_deps():
                         self.routes[(rule, m.upper())] = fn
                     return fn
                 return decorator
+
+            def after_request(self, fn):
+                self._after_request_fns.append(fn)
+                return fn
 
             def test_client(self):
                 return _DummyClient(self)
@@ -918,6 +952,253 @@ class Phase2PoolHangAndSshMeshTests(unittest.TestCase):
         md = prompt_builder.build_agent_prompt(cfg)
         self.assertIn("srv-a1 | ts=100.88.10.11", md)
         self.assertIn("Tailscale IP：`100.88.10.11`", md)
+
+
+class Phase3ModularSyncEventsAndClusterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        base = Path(self.tmpdir.name)
+        self.cfg_path = str(base / "servers.json")
+        self.key_path = str(base / "secret.key")
+        self.ssh_path = str(base / "ssh_config")
+        self.hist_path = str(base / "history.jsonl")
+        Path(self.ssh_path).write_text("", encoding="utf-8")
+
+        self.p1 = patch.object(server, "SERVER_CONFIG_PATH", self.cfg_path)
+        self.p2 = patch.object(server, "SECRET_KEY_PATH", self.key_path)
+        self.p3 = patch.object(server, "SSH_CONFIG_PATH", self.ssh_path)
+        self.p4 = patch.object(server, "HISTORY_PATH", self.hist_path)
+        self.p5 = patch.object(server, "_probe_selected_hosts_async", lambda *a, **kw: None)
+        self.p6 = patch.object(server.tunnel_manager, "sync", lambda *a, **kw: None)
+        for p in (self.p1, self.p2, self.p3, self.p4, self.p5, self.p6):
+            p.start()
+        with server.history_lock:
+            server._history_store = None
+        server._set_cached_ui_prefs(None)
+        with server.cache_lock:
+            server.cache["data"] = []
+            server.cache["last_update"] = time.time()
+
+    def tearDown(self):
+        with server.history_lock:
+            server._history_store = None
+        for p in (self.p6, self.p5, self.p4, self.p3, self.p2, self.p1):
+            p.stop()
+        self.tmpdir.cleanup()
+
+    def test_modular_static_assets_etag_304_path_traversal_and_gzip(self):
+        import gzip as _gzip
+        from gnvitop import dashboard
+
+        client = server.app.test_client()
+        idx_resp = client.get("/")
+        self.assertEqual(idx_resp.status_code, 200)
+        idx_html = idx_resp.get_data(as_text=True)
+        for asset in ("styles.css", "core.js", "manager.js", "cluster.js", "history.js", "cards.js"):
+            self.assertIn(f"/static/{asset}", idx_html)
+
+        # Backward-compatible bundled DASHBOARD_HTML property
+        bundled = dashboard.DASHBOARD_HTML
+        self.assertIn("function renderSummary(", bundled)
+        self.assertIn("function renderClusterReport(", bundled)
+
+        # Static asset Gzip compression + ETag + 304 Not Modified
+        css_resp = client.get("/static/styles.css", headers={"Accept-Encoding": "gzip, deflate"})
+        self.assertEqual(css_resp.status_code, 200)
+        self.assertEqual(css_resp.headers.get("Content-Encoding"), "gzip")
+        etag = css_resp.headers.get("ETag")
+        self.assertTrue(etag)
+        decompressed_css = _gzip.decompress(css_resp.get_data()).decode("utf-8")
+        self.assertIn(".host-card", decompressed_css)
+
+        not_mod = client.get("/static/styles.css", headers={"If-None-Match": etag})
+        self.assertEqual(not_mod.status_code, 304)
+        self.assertEqual(len(not_mod.get_data()), 0)
+
+        # Path traversal & Windows cross-drive protection
+        self.assertIsNone(dashboard.load_static_asset("../server.py"))
+        self.assertIsNone(dashboard.load_static_asset("..\\server.py"))
+        self.assertIsNone(dashboard.load_static_asset("D:/outside.js"))
+        self.assertIsNone(dashboard.load_static_asset("nul\x00.js"))
+        self.assertEqual(client.get("/static/../server.py").status_code, 404)
+
+    def test_cross_device_ui_prefs_sync_and_uninitialized_migration_guard(self):
+        client = server.app.test_client()
+
+        init_prefs = client.get("/api/config/ui-prefs").get_json()["ui_prefs"]
+        self.assertEqual(init_prefs["updated_at"], 0.0)
+
+        # Device A seeds initial localStorage preferences with if_uninitialized=True
+        r1 = client.post("/api/config/ui-prefs", json={
+            "host_order": ["srv-b", "srv-a"],
+            "collapsed_hosts": ["srv-a"],
+            "watched_hosts": ["srv-b"],
+            "if_uninitialized": True,
+        }).get_json()
+        self.assertTrue(r1["ok"])
+        self.assertFalse(r1.get("skipped", False))
+        ts1 = r1["ui_prefs"]["updated_at"]
+        self.assertGreater(ts1, 0)
+
+        # Device B attempts to auto-seed later with if_uninitialized=True -> skipped without overwriting Device A!
+        r2 = client.post("/api/config/ui-prefs", json={
+            "host_order": ["srv-a", "srv-b"],
+            "collapsed_hosts": [],
+            "if_uninitialized": True,
+        }).get_json()
+        self.assertTrue(r2["skipped"])
+        self.assertEqual(r2["ui_prefs"]["host_order"], ["srv-b", "srv-a"])
+
+        # Explicit user reorder on Device B updates ui_prefs and surfaces immediately on /api/gpus
+        r3 = client.post("/api/config/ui-prefs", json={
+            "host_order": ["localhost", "srv-b", "srv-a"],
+            "collapsed_hosts": ["srv-a", "localhost"],
+        }).get_json()
+        self.assertEqual(r3["ui_prefs"]["host_order"], ["localhost", "srv-b", "srv-a"])
+        self.assertEqual(r3["ui_prefs"]["watched_hosts"], ["srv-b"])
+
+        gpus_payload = client.get("/api/gpus").get_json()
+        self.assertEqual(gpus_payload["ui_prefs"]["host_order"], ["localhost", "srv-b", "srv-a"])
+        self.assertEqual(gpus_payload["ui_prefs"]["collapsed_hosts"], ["srv-a", "localhost"])
+
+    def test_24_7_event_timeline_without_webhook_push_and_filters_and_clear(self):
+        client = server.app.test_client()
+        sent_pushes = []
+        mon = notifier.NotificationMonitor(
+            sender=lambda *a, **kw: (sent_pushes.append((a, kw)) or (True, "ok")),
+            event_recorder=server.record_event_log,
+        )
+        # Notice webhook_config.enabled is False!
+        cfg_disabled_push = {
+            "hosts": [{"alias": "srv-a", "agent_enabled": True}],
+            "webhook_config": {
+                "enabled": False,
+                "confirm_samples": 1,
+                "cooldown_minutes": 10,
+                "events": {
+                    "host_offline": True,
+                    "host_recover": True,
+                    "gpu_hang": True,
+                    "gpu_hang_minutes": 20,
+                },
+            },
+        }
+        t0 = time.time() - 120
+        # 1. Baseline online -> offline -> recover -> hang
+        mon.evaluate([{"alias": "srv-a", "status": "ok", "gpus": []}], cfg_disabled_push, now_ts=t0)
+        mon.evaluate([{"alias": "srv-a", "status": "error", "error": "SSH timeout", "gpus": []}], cfg_disabled_push, now_ts=t0 + 10)
+        mon.evaluate([{
+            "alias": "srv-a",
+            "status": "ok",
+            "gpus": [{
+                "index": 0, "name": "A100", "gpu_utilization_pct": 0.0,
+                "memory_used_mb": 20480, "memory_total_mb": 81920, "memory_free_mb": 61440,
+                "suspected_hang": True, "stalled_seconds": 1500,
+                "processes": [{"pid": 9001, "user": "alice", "gpu_memory_mb": 20480, "command": "torchrun train.py"}],
+            }],
+        }], cfg_disabled_push, now_ts=t0 + 20)
+
+        # Zero external webhook HTTP pushes occurred because enabled=False
+        self.assertEqual(len(sent_pushes), 0)
+
+        # Yet all 3 status/alert events are recorded in SQLite events timeline!
+        ev_all = client.get("/api/events?range=24h").get_json()["events"]
+        self.assertEqual([e["event_type"] for e in ev_all], ["gpu_hang", "host_recover", "host_offline"])
+        self.assertTrue(all(e["pushed"] is False for e in ev_all))
+        sev_map = {e["event_type"]: e["severity"] for e in ev_all}
+        self.assertEqual(sev_map["host_offline"], "critical")
+        self.assertEqual(sev_map["host_recover"], "success")
+        self.assertEqual(sev_map["gpu_hang"], "warning")
+
+        # Comma-separated type filter
+        ev_conn = client.get("/api/events?range=24h&type=host_offline,host_recover").get_json()["events"]
+        self.assertEqual(len(ev_conn), 2)
+
+        # Clear events
+        clr = client.post("/api/events/clear", json={"host": "srv-a"}).get_json()
+        self.assertEqual(clr["deleted"], 3)
+        self.assertEqual(client.get("/api/events?range=24h").get_json()["count"], 0)
+
+    def test_cluster_analytics_summary_endpoint_power_kwh_and_dedup_user_leaderboard(self):
+        client = server.app.test_client()
+        server.save_server_config(
+            [
+                server._normalize_host_config({"alias": "srv-a", "hostname": "10.0.0.1", "zone": "机房A"}),
+                server._normalize_host_config({"alias": "srv-b", "hostname": "10.0.0.2", "zone": "机房B"}),
+            ],
+            monitor_local=False,
+        )
+        with server.cache_lock:
+            server.cache["data"] = [
+                {"alias": "srv-a", "status": "ok", "zone": "机房A", "gpus": [{"index": 0, "name": "NVIDIA A100"}, {"index": 1, "name": "NVIDIA A100"}]},
+                {"alias": "srv-b", "status": "ok", "zone": "机房B", "gpus": [{"index": 0, "name": "RTX 4090"}, {"index": 1, "name": "RTX 4090"}]},
+            ]
+
+        now = time.time()
+        store = server._get_history_store()
+        # Record 61 samples 60s apart across [now - 3600, now]:
+        # srv-a: 2 GPUs @ 90% util, 600W total, 120 GB used / 160 GB total
+        # srv-b: 2 GPUs @ 10% util, 400W total, 4 GB used / 48 GB total
+        # Cluster total power = 1000W steady over ~1 hour -> ~1.00 kWh; weighted util = (90*2 + 10*2)/4 = 50.0%
+        for step in range(61):
+            ts = now - 3600 + step * 60
+            store.record([
+                {
+                    "timestamp": ts, "alias": "srv-a", "status": "ok", "gpu_count": 2,
+                    "gpu_utils_pct": {"0": 90.0, "1": 90.0},
+                    "gpu_mem_used_mb": {"0": 61440.0, "1": 61440.0},
+                    "gpu_mem_total_mb": {"0": 81920.0, "1": 81920.0},
+                    "gpu_power_w": {"0": 300.0, "1": 300.0},
+                    "gpu_power_total_w": 600.0,
+                    "gpu_temperatures_c": {"0": 74.0, "1": 72.0},
+                },
+                {
+                    "timestamp": ts, "alias": "srv-b", "status": "ok", "gpu_count": 2,
+                    "gpu_utils_pct": {"0": 10.0, "1": 10.0},
+                    "gpu_mem_used_mb": {"0": 2048.0, "1": 2048.0},
+                    "gpu_mem_total_mb": {"0": 24576.0, "1": 24576.0},
+                    "gpu_power_w": {"0": 200.0, "1": 200.0},
+                    "gpu_power_total_w": 400.0,
+                    "gpu_temperatures_c": {"0": 48.0, "1": 46.0},
+                },
+            ], now=ts)
+
+        # Record overlapping DDP worker PIDs for alice across srv-a GPU 0 (1800s = 0.5h) and srv-b GPU 0 (1800s = 0.5h) -> 1.0h total
+        # and bob on srv-a GPU 1 (1800s = 0.5h) -> 0.5h total, polled every 60s across [now - 1800, now]
+        for step in range(30, 61):
+            ts = now - 3600 + step * 60
+            store.record([], now=ts, sessions_batch=[
+                {"alias": "srv-a", "gpu_index": 0, "pid": 101, "user": "alice", "command": "torchrun train.py", "timestamp": ts, "mem_mb": 61440.0},
+                {"alias": "srv-a", "gpu_index": 0, "pid": 102, "user": "alice", "command": "torchrun worker", "timestamp": ts, "mem_mb": 1024.0},
+                {"alias": "srv-b", "gpu_index": 0, "pid": 201, "user": "alice", "command": "python eval.py", "timestamp": ts, "mem_mb": 12288.0},
+                {"alias": "srv-a", "gpu_index": 1, "pid": 301, "user": "bob", "command": "python vllm.py", "timestamp": ts, "mem_mb": 51200.0},
+            ])
+
+        # Append a trailing transient SSH timeout on srv-a inside the final bucket to ensure the bucket does NOT drop srv-a's prior online GPUs/power
+        store.record([
+            {"timestamp": now, "alias": "srv-a", "status": "error", "gpu_count": 0},
+        ], now=now)
+
+        res = client.get("/api/history/cluster?range=1h").get_json()
+        kpi = res["kpi"]
+        self.assertEqual(kpi["host_count"], 2)
+        self.assertEqual(kpi["max_online_gpus"], 4)
+        self.assertAlmostEqual(kpi["avg_util_pct"], 50.0, delta=0.5)
+        self.assertAlmostEqual(kpi["avg_power_w"], 1000.0, delta=1.0)
+        self.assertAlmostEqual(kpi["estimated_kwh"], 1.0, delta=0.06)
+
+        users = res["users"]
+        self.assertEqual([u["user"] for u in users], ["alice", "bob"])
+        self.assertAlmostEqual(users[0]["gpu_hours"], 1.0, delta=0.05)
+        self.assertAlmostEqual(users[1]["gpu_hours"], 0.5, delta=0.05)
+        self.assertAlmostEqual(users[0]["share_pct"], 66.7, delta=1.0)
+        self.assertEqual(len(users[0]["top_hosts"]), 2)
+
+        hosts_by_alias = {h["alias"]: h for h in res["hosts"]}
+        self.assertEqual(hosts_by_alias["srv-a"]["zone"], "机房A")
+        self.assertEqual(hosts_by_alias["srv-a"]["gpu_model"], "NVIDIA A100")
+        self.assertAlmostEqual(hosts_by_alias["srv-a"]["avg_util_pct"], 90.0, delta=0.2)
+        self.assertAlmostEqual(hosts_by_alias["srv-b"]["avg_util_pct"], 10.0, delta=0.2)
 
 
 if __name__ == "__main__":

@@ -5,16 +5,27 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {test} = require('node:test');
 
-const source = fs.readFileSync(path.join(__dirname, '../gnvitop/dashboard.py'), 'utf8');
-const scripts = [...source.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
-scripts.forEach(script => new vm.Script(script)); // Check syntax of all dashboard scripts.
-const script = scripts.find(script => script.includes('function closeHistory()'));
-const historyScript = script.slice(script.indexOf('function closeHistory()'), script.indexOf('function renderSummary('));
+const staticDir = path.join(__dirname, '../gnvitop/static');
+const jsModules = ['core.js', 'manager.js', 'cluster.js', 'history.js', 'cards.js'];
+jsModules.forEach(file => {
+  const code = fs.readFileSync(path.join(staticDir, file), 'utf8');
+  new vm.Script(code, {filename: file}); // Check syntax of every modular JS file.
+});
+const historyScript = fs.readFileSync(path.join(staticDir, 'history.js'), 'utf8');
 
 function dashboard(fetch = () => {}) {
   const elements = new Map();
   const getElementById = id => {
-    if (!elements.has(id)) elements.set(id, {innerHTML: '', style: {}, classList: {remove() {}}});
+    if (!elements.has(id)) {
+      elements.set(id, {
+        innerHTML: '',
+        style: {},
+        attrs: {},
+        setAttribute(k, v) { this.attrs[k] = v; },
+        getBoundingClientRect: () => ({left: 0, top: 0, width: 560, height: 185}),
+        classList: {remove() {}, add() {}, toggle() {}, contains: () => false},
+      });
+    }
     return elements.get(id);
   };
   const context = vm.createContext({
@@ -114,6 +125,37 @@ test('multi-panel separation, GPU single-card filter, power/fan sensors, and use
 
   // Reset filter for subsequent tests
   context.setHistoryGpuFilter('all');
+});
+
+test('touch finger-scrubbing event updates synchronized crosshair across panels and inspector bar', () => {
+  const {context, getElementById} = dashboard();
+  context.renderHistory({
+    host: 'touch-box',
+    points: [
+      {timestamp: 1000, gpu_utils_pct: {0: 20}, gpu_power_w: {0: 110}, gpu_power_total_w: 110, gpu_users: {0: [{u: 'alice', m: 8192, c: 'train.py'}]}},
+      {timestamp: 2000, gpu_utils_pct: {0: 92}, gpu_power_w: {0: 310}, gpu_power_total_w: 310, gpu_users: {0: [{u: 'bob', m: 16384, c: 'sft.py'}]}},
+    ],
+  });
+
+  // Mock SVG identity CTM on gpu_util SVG so touch clientX maps directly to svgX
+  const svgEl = getElementById('history-svg-gpu_util');
+  svgEl.getScreenCTM = () => ({inverse: () => ({})});
+  svgEl.createSVGPoint = () => ({
+    x: 0,
+    y: 0,
+    matrixTransform() { return {x: this.x, y: this.y}; },
+  });
+
+  const hitEl = getElementById('history-hit-gpu_util');
+  assert.equal(typeof hitEl.ontouchstart, 'function');
+  assert.equal(typeof hitEl.ontouchmove, 'function');
+
+  // Touch near right edge (x = 540 -> timestamp 2000, bob's sft.py @ 310W)
+  hitEl.ontouchmove({touches: [{clientX: 540, clientY: 80}]});
+  assert.equal(getElementById('history-hover-group-gpu_util').style.opacity, '1');
+  assert.equal(getElementById('history-hover-group-gpu_power').style.opacity, '1');
+  assert.match(getElementById('history-inspector-bar').innerHTML, /310W/);
+  assert.match(getElementById('history-inspector-bar').innerHTML, /bob\(sft\.py\)/);
 });
 
 test('each GPU has a stable color and numeric order even when cards appear or disappear', () => {
